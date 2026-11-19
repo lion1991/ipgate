@@ -7,6 +7,7 @@
 1. **可行性验证**：✅ 2026-11-06 真机独立测试表实测通过（见 ADR 0012「验证」）。
 2. **agent + proto**（agent 0.2.11）：✅ 「仅名单」开着时渲染敲门 set 与规则；敲门 / 转发门逐级降级；`AgentSettings` 上报 `ssh_knock_port` / `ssh_knock_active`；`status` 打印敲门端口；控制台 `ssh-expose --allowlist` 遇敲门被拒同样报错不改设置。
 3. **客户端 core**：✅ 建 SSH 连接前敲门（IPv4 / IPv6 各一包）；派生算法与 agent 共用一组测试向量。
+   - 2026-11-19 修复：Mac 原生版此前一个敲门包都没发出去。App 沙箱只给了 `network.client`，敲门代码先显式 bind UDP socket，被拒（EPERM）后错误又被吞掉，所以只有本机 IP 在名单里的网络能连上。改为在不绑定的 socket 上直接发包。同时给客户端加了诊断日志（建连各阶段耗时、每个敲门包、慢或失败的 RPC），Mac 上用 `log show --predicate 'subsystem == "com.ipgate"'` 查看。
 4. **Mac 客户端**：「安全」显示敲门端口与生效态（未生效时给「重试」）；撤销名单的自锁警告改为：敲门生效时撤销本机不会锁住管理通道。
 5. **Tauri 客户端（iOS / Android）**：同 Mac。
 6. **真机验收**：✅ 2026-11-06 自用测试机（agent 0.2.11）+ Android 0.5.6 走流量验证能进（详见 ADR 0012「验证」）；iOS 真机待测。
