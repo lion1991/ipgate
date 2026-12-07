@@ -165,7 +165,35 @@ UNIT
     chmod 0644 "$UNIT_DST"
     log "未找到 ipgate-agent.service，已写入内置 unit"
   fi
+  install_legacy_sandbox
   systemctl daemon-reload
+}
+
+# systemd < 232（CentOS 7 为 219）不认 ProtectSystem=strict / ReadWritePaths / InaccessiblePaths，
+# 只告警忽略，等于整个文件系统沙箱失效。用老写法补一份同等限制的 drop-in；systemd 升级后删掉它。
+install_legacy_sandbox() {
+  local dir="${UNIT_DST}.d" f="${UNIT_DST}.d/legacy-systemd.conf" ver
+  ver="$(systemctl --version 2>/dev/null | awk 'NR==1{print $2}' || true)"
+  case "$ver" in ''|*[!0-9]*) return 0 ;; esac
+  if [ "$ver" -ge 232 ]; then
+    rm -f "$f"
+    rmdir "$dir" 2>/dev/null || true
+    return 0
+  fi
+  mkdir -p "$dir"
+  cat > "$f" <<'DROPIN'
+# 由 ipgate install.sh 生成：本机 systemd < 232，主 unit 里的 ProtectSystem=strict / ReadWritePaths /
+# InaccessiblePaths 不生效，这里用老写法补上同等限制。
+# ReadOnlyDirectories=/ 连 /proc 也只读，故单独放开 /proc/sys/net（开 ip_forward 要写）。
+# 单个文件只能列进 ReadOnlyDirectories：老版本里 InaccessibleDirectories 指向文件会让整套挂载沙箱静默失效。
+[Service]
+ReadOnlyDirectories=/
+ReadWriteDirectories=/var/lib/ipgate /etc /proc/sys/net
+InaccessibleDirectories=-/etc/sudoers.d -/etc/cron.d -/etc/cron.daily -/etc/cron.hourly -/etc/cron.weekly -/etc/cron.monthly
+ReadOnlyDirectories=-/etc/sudoers -/etc/crontab
+DROPIN
+  chmod 0644 "$f"
+  log "systemd $ver < 232：已写入兼容沙箱 $f"
 }
 
 # 收集需放行的管理来源 IP（防自锁）。sudo 会清掉 SSH_CONNECTION/SSH_CLIENT，

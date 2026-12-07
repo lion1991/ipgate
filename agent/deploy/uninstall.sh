@@ -33,6 +33,8 @@ done
 log "停止并禁用服务"
 systemctl disable --now ipgate-agent.service 2>/dev/null || true
 rm -f "$UNIT_DST"
+rm -f "${UNIT_DST}.d/legacy-systemd.conf"   # install.sh 在老 systemd 上补的沙箱 drop-in
+rmdir "${UNIT_DST}.d" 2>/dev/null || true
 systemctl daemon-reload 2>/dev/null || true
 
 warn "接下来将 flush 掉 inet ipgate 表——这会**拆除防火墙**，主机回到无 ipgate 规则的状态。"

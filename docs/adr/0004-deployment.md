@@ -31,8 +31,12 @@ agent 要部署到任意 Linux VPS 上长期运行。default-drop 模型（ADR 0
 
 - `Type=simple`，`ExecStart=… run`，`Restart=on-failure`。启动即应用 ruleset；失败则退出非 0 → 重启重试。
 - `Wants=network-pre.target` + `Before=network-pre.target`：防火墙在网络起来前就位。绑定 `0.0.0.0:19186` 在网卡未配置时也能成功，accept 自然等到网络就绪。
-- 加硬（root 下仍尽量收敛）：`NoNewPrivileges`、`ProtectSystem=strict` + `ReadWritePaths=/var/lib/ipgate`、`ProtectHome`、`PrivateTmp`。
+- 加硬（root 下仍尽量收敛）：`NoNewPrivileges`、`ProtectSystem=strict` + `ReadWritePaths=/var/lib/ipgate /etc` + `InaccessiblePaths` 挖空 sudoers/cron、`ProtectHome`、`PrivateTmp`。
   - **不可过严**：nft 需 netlink，故 `RestrictAddressFamilies` 必须含 `AF_NETLINK`（及 AF_UNIX/AF_INET/AF_INET6）；不启用会屏蔽 netlink 的 `ProtectKernelTunables` 等。
+  - **老 systemd（< 232，如 CentOS 7 的 219）**：不认 `ProtectSystem=strict`、`ReadWritePaths`、`InaccessiblePaths`，只告警后忽略，文件系统沙箱整个失效。`install.sh` 按 `systemctl --version` 判断，低于 232 时写 `ipgate-agent.service.d/legacy-systemd.conf`，用老指令补同等限制：`ReadOnlyDirectories=/` + `ReadWriteDirectories=/var/lib/ipgate /etc /proc/sys/net` + `InaccessibleDirectories` 挖空 sudoers.d/cron 目录；`/etc/sudoers`、`/etc/crontab` 两个单文件改列进 `ReadOnlyDirectories`。systemd 升到 232 及以上后，重跑 install.sh 会删掉这个 drop-in；版本号解析不出来时不写也不删。卸载时 uninstall.sh 一并删除。
+    - 实测（自用测试机，systemd 219）：`InaccessibleDirectories` 一旦指向单个文件，整套挂载沙箱静默失效，服务照常启动、全盘可写，所以单文件不能放进它。
+    - `ReadOnlyDirectories=/` 会连 /proc 一起只读，`/proc/sys/net` 要单独放开：开 ip_forward 要写这里。比新版 strict 更严，/proc/sys 其余部分仍只读。
+    - 没补 `ProtectKernelLogs`：219 没有对应指令。
 - 不设 `After=nftables.service`：避免与系统 nft 加载的排序死结；改由对账循环兜底。
 
 ## 安装脚本（install.sh）职责
