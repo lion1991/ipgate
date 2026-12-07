@@ -209,6 +209,26 @@ async fn handle_conn(
             }
         };
         let resp = match serde_json::from_slice::<RpcRequest>(&raw) {
+            Ok(RpcRequest::RelayOpen { host, port, knock }) => {
+                tracing::info!(%device, ?host, port, knock = knock.is_some(), "中转连接");
+                match crate::relay::connect(&host, port, knock).await {
+                    Ok(target) => {
+                        let store = st.store.clone();
+                        let still = move || store.lock_safe().get_device_by_pubkey(&peer_key).is_some();
+                        // 连接目标最长 15 秒，期间设备可能已被撤销。
+                        if !still() {
+                            return Ok(());
+                        }
+                        conn.send(&serde_json::to_vec(&RpcResponse::Ok(serde_json::Value::Null))?).await?;
+                        let client = conn.into_inner();
+                        let _ = client.set_nodelay(true);
+                        crate::relay::pipe(client, target, still, crate::relay::CHECK_INTERVAL, crate::relay::IDLE_TIMEOUT)
+                            .await;
+                        return Ok(());
+                    }
+                    Err(msg) => RpcResponse::Err(ApiError::new(ErrorCode::Internal, msg)),
+                }
+            }
             Ok(req) => {
                 if matches!(req, RpcRequest::Whoami) && client_ip.is_none() {
                     client_ip = Some(resolve_client_ip(local, peer, st.cfg.ssh_port).await);
@@ -337,6 +357,7 @@ fn dispatch(st: &AppState, device: DeviceId, peer_ip: IpAddr, req: RpcRequest) -
         }
         // 要发网络请求，由连接循环异步处理，不进这里。
         EgressIp => Err(ApiError::new(ErrorCode::Internal, "EgressIp 须经连接循环处理")),
+        RelayOpen { .. } => Err(ApiError::new(ErrorCode::Internal, "RelayOpen 须经连接循环处理")),
         SetOpenAll { enabled, duration_secs } => {
             tracing::warn!(%device, enabled, ?duration_secs, "特权操作：设置放行所有 IP");
             to_val(handlers::set_open_all(st, enabled, duration_secs)?)

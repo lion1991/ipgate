@@ -69,7 +69,7 @@ impl RulesetConfig {
 
 /// SSH 敲门参数（ADR 0012）：发往 UDP `port`、载荷前 16 字节等于 `token` 的包让源 IP 获准连 SSH
 /// [`KNOCK_TTL_SECS`] 秒。agent 与客户端各自从 access key 派生（proto 不引密码学库）。
-#[derive(Clone, PartialEq, Eq)]
+#[derive(Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct SshKnock {
     pub port: u16,
     pub token: [u8; 16],

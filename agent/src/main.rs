@@ -15,6 +15,7 @@ mod netinfo;
 mod nft;
 mod noise;
 mod reconcile;
+mod relay;
 mod resolve;
 mod sshd;
 mod sshpeer;

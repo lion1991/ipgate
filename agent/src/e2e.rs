@@ -1062,3 +1062,56 @@ async fn legacy_config_ssh_overlap_does_not_block_unrelated_public_ports() {
     expect_code(&mut cli, public_req(ForwardProto::Tcp, 22, 22, ""), ErrorCode::BadRequest).await;
     let _ = std::fs::remove_dir_all(&srv.data_dir);
 }
+
+/// ADR 0015：RelayOpen 成功后连接变成到目标的裸管道；连不上时报错，连接仍可发 RPC；给了敲门参数就代发。
+#[tokio::test]
+async fn relay_open_pipes_raw_bytes() {
+    use tokio::io::{AsyncReadExt, AsyncWriteExt};
+    let srv = spawn().await;
+    let (priv_, _) = gen_device();
+    let mut cli = connect_with(
+        &srv,
+        &priv_,
+        HandshakeHello { pairing_code: Some(new_code(&srv)), device_name: Some("x".into()) },
+    )
+    .await
+    .unwrap();
+
+    // 连不上：报错，连接留在 RPC 模式。
+    // 端口 1（tcpmux）本机不会有服务；刚释放的临时端口可能被并行测试复用，不可靠。
+    let closed = 1;
+    let msg = expect_code(
+        &mut cli,
+        RpcRequest::RelayOpen { host: "127.0.0.1".into(), port: closed, knock: None },
+        ErrorCode::Internal,
+    )
+    .await;
+    assert!(msg.contains("连不上"), "{msg}");
+    let _: Allowlist = cli.ok(RpcRequest::ListAllowlist).await;
+
+    // 回显目标 + 敲门接收端。
+    let target = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let tport = target.local_addr().unwrap().port();
+    tokio::spawn(async move {
+        let (mut s, _) = target.accept().await.unwrap();
+        let mut buf = [0u8; 64];
+        let n = s.read(&mut buf).await.unwrap();
+        s.write_all(&buf[..n]).await.unwrap();
+    });
+    let udp = tokio::net::UdpSocket::bind("127.0.0.1:0").await.unwrap();
+    let knock = SshKnock { port: udp.local_addr().unwrap().port(), token: [9; 16] };
+
+    let r = cli.rpc(RpcRequest::RelayOpen { host: "127.0.0.1".into(), port: tport, knock: Some(knock) }).await;
+    assert_eq!(r, RpcResponse::Ok(serde_json::Value::Null));
+    let mut got = [0u8; 16];
+    let n = tokio::time::timeout(std::time::Duration::from_secs(2), udp.recv(&mut got)).await.unwrap().unwrap();
+    assert_eq!(&got[..n], &[9; 16]);
+
+    let mut raw = cli.conn.into_inner();
+    raw.write_all(b"SSH-2.0-test\r\n").await.unwrap();
+    let mut buf = [0u8; 14];
+    raw.read_exact(&mut buf).await.unwrap();
+    assert_eq!(&buf, b"SSH-2.0-test\r\n");
+
+    let _ = std::fs::remove_dir_all(&srv.data_dir);
+}

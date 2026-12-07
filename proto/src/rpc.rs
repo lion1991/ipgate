@@ -6,7 +6,7 @@
 
 use crate::{
     AddForwardRequest, AllowRequest, ApiError, DeviceId, ForwardId, ForwardProto, PairingCode,
-    PortRange, PublicPortRequest, RevokeRequest,
+    PortRange, PublicPortRequest, RevokeRequest, SshKnock,
 };
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
@@ -106,6 +106,15 @@ pub enum RpcRequest {
         #[serde(default)]
         duration_secs: Option<u64>,
     },
+    /// 本机作中转（ADR 0015）：agent 连 `host:port`（目标主机的 SSH），回 `Ok(null)` 后这条连接
+    /// 不再走 Noise 帧，改为与目标之间的双向裸字节管道；连不上回错误，连接照常留在 RPC 模式。
+    /// `knock` 为目标的敲门参数（客户端按目标的 access key 算好），给了就在连接期间由本机代发。
+    RelayOpen {
+        host: String,
+        port: u16,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        knock: Option<SshKnock>,
+    },
 }
 
 /// 「放行所有 IP」单次开启的最长时长（秒）；更长的用永久。
@@ -189,6 +198,19 @@ mod tests {
         let s: AgentSettings =
             serde_json::from_str(r#"{"ssh_allowlist_only":false,"ssh_port":22}"#).unwrap();
         assert_eq!((s.open_all, s.open_all_expires_in_secs), (None, None));
+    }
+
+    #[test]
+    fn relay_open_wire_format() {
+        let r = RpcRequest::RelayOpen { host: "203.0.113.7".into(), port: 22, knock: None };
+        assert_eq!(
+            serde_json::to_string(&r).unwrap(),
+            r#"{"op":"relay_open","body":{"host":"203.0.113.7","port":22}}"#
+        );
+        let k = SshKnock { port: 40000, token: [7; 16] };
+        let r = RpcRequest::RelayOpen { host: "h".into(), port: 22, knock: Some(k) };
+        let back: RpcRequest = serde_json::from_str(&serde_json::to_string(&r).unwrap()).unwrap();
+        assert_eq!(back, r);
     }
 
     #[test]

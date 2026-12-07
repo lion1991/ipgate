@@ -131,6 +131,11 @@ impl<S: AsyncRead + AsyncWrite + Unpin> NoiseConn<S> {
         &self.peer
     }
 
+    /// 交出底层流（中转切换为裸管道用，ADR 0015）。按帧精确读取，没有预读缓冲，交出时不丢字节。
+    pub fn into_inner(self) -> S {
+        self.stream
+    }
+
     /// 收一条逻辑明文消息（累积多帧到 4B 长度头指示的长度为止）。
     pub async fn recv(&mut self) -> Result<Vec<u8>> {
         let mut out: Vec<u8> = Vec::new();
