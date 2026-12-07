@@ -143,3 +143,10 @@ Noise 层夹在 TCP 与应用之间，使 reqwest/axum「跑在流上」很别�
 - 做法：agent 收到隧道连接（对端恒为 loopback）的 `whoami` 时，经 `/proc/net/tcp{,6}` + `/proc/*/fd` 找到持有该 loopback socket 的 sshd 会话进程，取其 SSH 连接的对端地址返回（`agent/src/sshpeer.rs`）。依赖 agent 以 root 且不受 CAP_SYS_PTRACE 限制运行；反查失败回退 loopback。
 - 用户定案：客户端以主机实测 IP 为首要、最可信来源，「放行本机」默认用它；外部 echo 保留作对照，不一致时提示。agent 返回 loopback（旧版 / 反查失败）时回退外部 echo。有实测时「已放行」只看实测 IP（外部 IP 放行了不算），「放行到全部主机」按各主机各自的实测分别放行。
 - 局限：反映的是本设备 SSH 连接的出口；本机其他应用若走不同分流路径仍可能不同。经跳板机时得到跳板 IP。
+
+## 补充：SSH 层抗量子密钥交换（2026-12-07）
+
+- 客户端 russh 升到 0.66 并开 `kex-sntrup`，密钥交换按 mlkem768x25519 → sntrup761x25519（含 `@openssh.com` 旧名）→ curve25519 的顺序协商。此前 russh 0.61 只有 mlkem，Debian 12、Ubuntu 22.04–24.04 自带的 OpenSSH（9.9 以下）只提供 sntrup，客户端会退回 curve25519。客户端单测锁住这个顺序，防止 feature 丢失后静默退回经典算法。
+- 优先级不高的原因：隧道里的 Noise 用 psk0 混入 128 位访问密钥，PSK 经二维码线下传递、从不过网络。即使「先录后解」的攻击者用量子计算机破解了 SSH 和 Noise 的 X25519，没有 PSK 仍解不开 RPC 内容。SSH 层抗量子保护的是外层元数据。
+- 已知风险：sntrup 实现依赖 `sntrup-kem 0.1.0-rc.0`（预发布、未见公开审计）。它与 X25519 混合使用，即便有缺陷，强度也不低于原来的 curve25519。
+- 不在客户端补 sntrup、改为升级服务器 OpenSSH 的方案也可行，但涉及的主机多，Ubuntu 24.04 还得自行编译，因此未采用。
