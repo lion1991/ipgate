@@ -47,14 +47,15 @@ impl NoiseIdentity {
     /// 载入或首次生成静态密钥对。文件 = priv(32)‖pub(32)。
     pub fn load_or_generate(data_dir: &Path) -> Result<Self> {
         let path = data_dir.join(STATIC_FILE);
-        if let Ok(bytes) = std::fs::read(&path) {
+        if path.try_exists()? {
+            let bytes = std::fs::read(&path).context("读取 noise_static.key 失败")?;
             if bytes.len() == 64 {
                 return Ok(Self {
                     private: bytes[..32].to_vec(),
                     public: bytes[32..].to_vec(),
                 });
             }
-            // 长度不符＝损坏：重建（旧部署无此文件，正常走生成分支）。
+            anyhow::bail!("noise_static.key 长度异常，请恢复原密钥，未覆盖现有身份");
         }
         let kp = snow::Builder::new(params()?)
             .generate_keypair()
@@ -62,7 +63,7 @@ impl NoiseIdentity {
         let mut blob = Vec::with_capacity(64);
         blob.extend_from_slice(&kp.private);
         blob.extend_from_slice(&kp.public);
-        crate::util::write_private(&path, &blob).context("写入 noise_static.key 失败")?;
+        crate::util::atomic_write(&path, &blob, 0o600).context("写入 noise_static.key 失败")?;
         Ok(Self {
             private: kp.private,
             public: kp.public,

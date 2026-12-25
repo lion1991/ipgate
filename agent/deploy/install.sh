@@ -20,8 +20,7 @@
 #   --force     即使已是目标版本也强制重新下载安装
 #   --yes / -y  跳过所有交互确认（无人值守）
 #
-# 注：sudo 默认会清掉 SSH_CONNECTION，脚本已用扫进程环境/who 的方式找回 SSH 来源 IP；
-#     若仍探测不到（如 curl|bash 无 tty），用 --allow 指定，或 `sudo -E` 保留环境。
+# 只在首次安装时读取当前 SSH 会话。sudo 清掉相关变量时可用 --allow 显式指定。
 #
 set -euo pipefail
 
@@ -41,6 +40,8 @@ REPO="${IPGATE_REPO:-lion1991/ipgate}"
 VERSION="${IPGATE_VERSION:-latest}"
 BIN_SRC=""
 TMP_BIN=""
+STAGED=""
+RESUME_SERVICE=0
 ASSUME_YES=0
 ALLOW_EXTRA=""
 FORCE=0
@@ -49,7 +50,13 @@ log()  { printf '\033[1;32m[ipgate]\033[0m %s\n' "$*"; }
 warn() { printf '\033[1;33m[ipgate] 警告:\033[0m %s\n' "$*" >&2; }
 die()  { printf '\033[1;31m[ipgate] 错误:\033[0m %s\n' "$*" >&2; exit 1; }
 
-cleanup() { [ -n "$TMP_BIN" ] && rm -f "$TMP_BIN" 2>/dev/null || true; }
+cleanup() {
+  [ -z "$TMP_BIN" ] || rm -f "$TMP_BIN" || true
+  [ -z "$STAGED" ] || rm -f "$STAGED" || true
+  if [ "$RESUME_SERVICE" = 1 ]; then
+    systemctl start ipgate-agent.service || warn "请手动恢复 ipgate-agent 服务"
+  fi
+}
 trap cleanup EXIT
 
 # 交互确认：优先读 /dev/tty，使 `curl | bash` 下仍能提问。
@@ -135,8 +142,11 @@ install_unit() {
 [Unit]
 Description=ipgate agent — nftables 放行名单管理（default-drop）
 Documentation=https://github.com/lion1991/ipgate
+# 提前启动不能再隐式排在 basic.target 之后，否则可能与 cloud-init 成环。
+DefaultDependencies=no
+Conflicts=shutdown.target
 Wants=network-pre.target
-Before=network-pre.target
+Before=network-pre.target shutdown.target
 After=local-fs.target
 
 [Service]
@@ -196,20 +206,24 @@ DROPIN
   log "systemd $ver < 232：已写入兼容沙箱 $f"
 }
 
-# 收集需放行的管理来源 IP（防自锁）。sudo 会清掉 SSH_CONNECTION/SSH_CLIENT，
-# 故 root 时再扫进程环境找回；叠加 who 与 --allow。去重、剔除空与本地显示 :0。
+# 只接受当前会话，残留进程和其它会话的地址不代表管理员授权。
 collect_admin_ips() {
-  # 在命令替换的子shell里跑：关掉 errexit/pipefail，容忍 /proc 进程退出竞态、grep 无匹配。
-  set +e +o pipefail
-  {
-    [ -n "${SSH_CONNECTION:-}" ] && awk '{print $1}' <<<"$SSH_CONNECTION"
-    [ -n "${SSH_CLIENT:-}" ]     && awk '{print $1}' <<<"$SSH_CLIENT"
-    # sudo 清掉环境变量 → root 扫进程环境找回；cat 一把抓，2>/dev/null 容忍文件瞬时消失。
-    [ "$(id -u)" = 0 ] && cat /proc/*/environ 2>/dev/null | tr '\0' '\n' \
-      | sed -n 's/^SSH_CONNECTION=//p' | awk '{print $1}'
-    who 2>/dev/null | sed -n 's/.*(\([0-9A-Fa-f:.]*\)).*/\1/p'
-    [ -n "$ALLOW_EXTRA" ] && printf '%s\n' "$ALLOW_EXTRA"
-  } 2>/dev/null | grep -vE '^$|^:0' | sort -u
+  local connection="${SSH_CONNECTION:-${SSH_CLIENT:-}}"
+  printf '%s\n' "${connection%% *}" "$ALLOW_EXTRA" | sort -u
+}
+
+# Type=simple 的 restart 成功并不表示新进程存活。连续观察同一主进程，拒绝重启循环。
+restart_checked() {
+  local pid current i
+  systemctl restart ipgate-agent.service || return 1
+  pid="$(systemctl show -p MainPID ipgate-agent.service)" || return 1
+  [[ "$pid" =~ ^MainPID=[1-9][0-9]*$ ]] || return 1
+  for i in 1 2 3; do
+    sleep 1
+    systemctl is-active --quiet ipgate-agent.service || return 1
+    current="$(systemctl show -p MainPID ipgate-agent.service)" || return 1
+    [ "$current" = "$pid" ] || return 1
+  done
 }
 
 # 探测本机实际的 SSH 端口（有些主机改了非 22）。ruleset 无条件放行的就是 ssh_port——探错会在
@@ -351,7 +365,7 @@ if [ -z "$BIN_SRC" ]; then
   [ "$target" = latest ] && target="$(resolve_latest_tag)"
   installed=""
   if [ -x "$PREFIX/ipgate-agent" ]; then
-    iv="$("$PREFIX/ipgate-agent" -V 2>/dev/null | awk '{print $2}')"
+    iv="$("$PREFIX/ipgate-agent" -V 2>/dev/null | awk '{print $2}' || true)"
     [ -n "$iv" ] && installed="v$iv"
   fi
   if [ "$FORCE" != 1 ] && [ -n "$target" ] && [ "$installed" = "$target" ]; then
@@ -368,7 +382,7 @@ if [ -z "$BIN_SRC" ]; then
     install_unit
     install_updater
     systemctl enable ipgate-agent.service >/dev/null 2>&1 || true
-    systemctl restart ipgate-agent.service 2>/dev/null || true
+    restart_checked || die "刷新服务失败，请检查 journalctl -u ipgate-agent -e"
     exit 0
   fi
   if [ -n "$installed" ]; then
@@ -395,7 +409,16 @@ fi
 
 # --- 安装文件 ---
 log "安装二进制 -> $PREFIX/ipgate-agent"
-install -m 0755 "$BIN_SRC" "$PREFIX/ipgate-agent"
+STAGED="$(mktemp "$PREFIX/.ipgate-agent.XXXXXXXX")"
+install -m 0755 "$BIN_SRC" "$STAGED"
+"$STAGED" -V >/dev/null || die "新二进制无法运行，请核对架构。未覆盖现有程序。"
+had_binary=0
+if [ -f "$PREFIX/ipgate-agent" ]; then
+  had_binary=1
+  install -m 0755 "$PREFIX/ipgate-agent" "$PREFIX/ipgate-agent.prev"
+fi
+mv -f "$STAGED" "$PREFIX/ipgate-agent"
+STAGED=""
 
 mkdir -p "$CONF_DIR"
 ssh_port_detected="$(detect_ssh_port)"
@@ -454,12 +477,17 @@ np_cfg="$(grep -o '"mgmt_port"[^,]*' "$CONF_DIR/config.json" 2>/dev/null | grep 
 suser_cfg="$(grep -o '"ssh_user"[^,]*' "$CONF_DIR/config.json" 2>/dev/null | sed 's/.*: *"//; s/".*//' || true)"
 provision_tunnel_key "${np_cfg:-19186}" "${suser_cfg:-root}"
 
-# --- SSH 不会自锁（ADR 0007）---
-# ruleset 无条件放行 ssh_port，故 default-drop 生效后 SSH 仍可从任意 IP 连入
-# （由 SSH 自身密钥鉴权保护）。下面把识别到的管理 IP 也加进名单仅作额外便利（访问其他服务）。
+# 升级不自动授权。只有全新安装才从当前 SSH 会话提取来源。
 eff_ssh_port="$(grep -o '"ssh_port"[^,]*' "$CONF_DIR/config.json" 2>/dev/null | grep -o '[0-9][0-9]*' | head -1 || true)"
 [ -n "$eff_ssh_port" ] || eff_ssh_port=22
-admin_ips="$(collect_admin_ips)"
+admin_ips="$ALLOW_EXTRA"
+if [ "$config_fresh" = 1 ] && [ "$had_binary" = 0 ] && [ ! -e "$DATA_DIR/state.json" ]; then
+  admin_ips="$(collect_admin_ips)"
+elif [ -n "$admin_ips" ] && systemctl is-active --quiet ipgate-agent.service; then
+  # 显式 --allow 走离线 CLI，先释放写锁。中途失败也要恢复原服务。
+  systemctl stop ipgate-agent.service
+  RESUME_SERVICE=1
+fi
 if [ -n "$admin_ips" ]; then
   while IFS= read -r aip; do
     [ -z "$aip" ] && continue
@@ -468,7 +496,7 @@ if [ -n "$admin_ips" ]; then
       && log "已额外放行管理来源 $c" || warn "跳过无法识别的来源: $aip"
   done <<<"$admin_ips"
 fi
-warn "SSH 端口 $eff_ssh_port 已由 ruleset 无条件放行，default-drop 不会锁死 SSH。"
+warn "SSH 管理端口为 $eff_ssh_port。请保留当前会话，确认新连接可用后再断开。"
 
 # 全新安装默认开转发名单门（ADR 0008）：端口转发与 Docker 映射端口同样只放名单与公开端口。
 # 保留了既有配置的（升级）主机不动，免得突然掐断在用的转发；内核不支持则保持全开，不阻断安装。
@@ -479,21 +507,28 @@ if [ "$config_fresh" = 1 ]; then
     warn "转发名单门未开启，转发（含 Docker 映射）保持对全网开放：$gate_out"
   fi
 fi
-warn "若本机对外提供 Web 等服务（含 Docker 映射端口），务必把 80/443 写进 config.json 的 public_tcp！"
+warn '若要对外提供 Web 等服务（含 Docker 映射端口），请在客户端添加公开端口。手动配置示例："public_tcp": [{"start":80,"end":80},{"start":443,"end":443}]'
 
 # --- 安装 systemd unit + 升级命令 ---
 install_unit
 install_updater
 systemctl enable ipgate-agent.service >/dev/null 2>&1 || true
-# 用 restart 而非 enable --now：无论之前是否在跑，都拉起新二进制 —— 重复运行脚本 = 原地升级。
-systemctl restart ipgate-agent.service
-
-sleep 1
-if systemctl is-active --quiet ipgate-agent.service; then
-  log "服务已启动。"
-else
-  warn "服务未处于 active，请查看: journalctl -u ipgate-agent -e"
+RESUME_SERVICE=0
+if ! restart_checked; then
+  if [ "$had_binary" = 1 ]; then
+    warn "新版本未稳定运行，尝试恢复旧二进制。"
+    systemctl stop ipgate-agent.service || true
+    STAGED="$(mktemp "$PREFIX/.ipgate-agent.XXXXXXXX")"
+    install -m 0755 "$PREFIX/ipgate-agent.prev" "$STAGED"
+    mv -f "$STAGED" "$PREFIX/ipgate-agent"
+    STAGED=""
+    if restart_checked; then
+      die "升级失败，已恢复旧程序。请检查 journalctl -u ipgate-agent -e"
+    fi
+  fi
+  die "服务启动失败，请检查 journalctl -u ipgate-agent -e"
 fi
+log "服务已启动。"
 
 echo
 # 已有配对设备 = 升级场景，不再生成新配对码；否则首装，打印一个。

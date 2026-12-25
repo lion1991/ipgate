@@ -64,7 +64,7 @@ impl Default for AgentConfig {
 impl AgentConfig {
     /// 从 JSON 文件加载；文件不存在时返回默认配置。
     pub fn load(path: &Path) -> Result<Self> {
-        if path.exists() {
+        if path.try_exists()? {
             let text = std::fs::read_to_string(path)
                 .with_context(|| format!("读取配置失败: {}", path.display()))?;
             serde_json::from_str(&text).with_context(|| format!("解析配置失败: {}", path.display()))
@@ -140,6 +140,20 @@ impl AgentConfig {
             .find(|p| self.covers_ssh(p.proto, p.ports))
     }
 
+    /// 混合协议和区间仍能转发其它流量。唯一监听目标就是 SSH 时不能报成功。
+    pub fn validate_forward_ports(
+        &self,
+        proto: ForwardProto,
+        listen: PortRange,
+        dest: PortRange,
+    ) -> Result<(), String> {
+        ipgate_proto::validate_ports(&listen, &dest)?;
+        if proto == ForwardProto::Tcp && listen == PortRange::single(self.ssh_port) {
+            return Err(format!("TCP {} 是 SSH 管理端口，不能转发", self.ssh_port));
+        }
+        Ok(())
+    }
+
     pub fn covers_ssh(&self, proto: ForwardProto, ports: PortRange) -> bool {
         proto != ForwardProto::Udp && ports.contains(self.ssh_port)
     }
@@ -161,6 +175,17 @@ impl AgentConfig {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn only_ssh_is_rejected_but_ranges_and_udp_remain_usable() {
+        let c = AgentConfig { ssh_port: 22222, ..AgentConfig::default() };
+        let port = PortRange::single(22222);
+        assert!(c.validate_forward_ports(ForwardProto::Tcp, port, port).is_err());
+        assert!(c.validate_forward_ports(ForwardProto::Udp, port, port).is_ok());
+        assert!(c.validate_forward_ports(ForwardProto::Both, port, port).is_ok());
+        let all = PortRange { start: 1, end: 65535 };
+        assert!(c.validate_forward_ports(ForwardProto::Tcp, all, port).is_ok());
+    }
 
     #[test]
     fn default_ports() {

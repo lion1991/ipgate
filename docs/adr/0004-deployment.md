@@ -14,9 +14,9 @@ agent 要部署到任意 Linux VPS 上长期运行。default-drop 模型（ADR 0
 |------|------|
 | 运行身份 | **root**（最省事、兼容性最好；遇 cap 问题无需排查 ambient capability） |
 | 分发 | **静态 musl 单二进制**（x86_64 / aarch64-unknown-linux-musl），无运行时依赖，拷贝即用 |
-| 开机顺序 | **防火墙提前**：systemd unit `Before=network-pre.target`，网卡配置前建立 default-drop，关闭暴露窗口（同 ufw/firewalld 做法） |
+| 开机顺序 | systemd unit 在本地文件系统就绪后、network-pre.target 前启动进程，尽早加载防火墙 |
 | 持久化 | 不写 `/etc/nftables.conf`；agent 启动即原子重建 + 对账循环兜底（内核被外部清掉会在一个 interval 内自愈） |
-| 防自锁 | 安装脚本检测 `$SSH_CONNECTION` 的来源 IP，先 `ipgate-agent allow <ip>` 注入放行名单，再启动服务 |
+| 防自锁 | 全新安装只从当前 SSH 会话读取来源，也可显式指定 `--allow <IP>` |
 
 ## 文件布局
 
@@ -30,7 +30,8 @@ agent 要部署到任意 Linux VPS 上长期运行。default-drop 模型（ADR 0
 ## systemd unit 要点
 
 - `Type=simple`，`ExecStart=… run`，`Restart=on-failure`。启动即应用 ruleset；失败则退出非 0 → 重启重试。
-- `Wants=network-pre.target` + `Before=network-pre.target`：防火墙在网络起来前就位。绑定 `0.0.0.0:19186` 在网卡未配置时也能成功，accept 自然等到网络就绪。
+- `run` 在读取配置和密钥前用一条独立 nft 事务创建启动保护，无需写临时文件。已有 input 链时保留运行中的策略。冷启动时暂时拒绝新的外部连接和转发，保留回环、已建立连接和基本 IPv6 邻居发现。正常规则原子替换保护表。无法加载时不猜测 SSH 策略，需从现有会话或控制台修复。
+- `DefaultDependencies=no` 避免隐式依赖 basic.target 与 cloud-init 形成排序环。显式配置 `After=local-fs.target`、`Before=network-pre.target shutdown.target` 和 `Conflicts=shutdown.target`。`Type=simple` 不等待 nft 完成，不能保证网络就绪前已加载规则。保护依赖 nft 可用且 agent 能执行。
 - 加硬（root 下仍尽量收敛）：`NoNewPrivileges`、`ProtectSystem=strict` + `ReadWritePaths=/var/lib/ipgate /etc` + `InaccessiblePaths` 挖空 sudoers/cron、`ProtectHome`、`PrivateTmp`。
   - **不可过严**：nft 需 netlink，故 `RestrictAddressFamilies` 必须含 `AF_NETLINK`（及 AF_UNIX/AF_INET/AF_INET6）；不启用会屏蔽 netlink 的 `ProtectKernelTunables` 等。
   - **老 systemd（< 232，如 CentOS 7 的 219）**：不认 `ProtectSystem=strict`、`ReadWritePaths`、`InaccessiblePaths`，只告警后忽略，文件系统沙箱整个失效。`install.sh` 按 `systemctl --version` 判断，低于 232 时写 `ipgate-agent.service.d/legacy-systemd.conf`，用老指令补同等限制：`ReadOnlyDirectories=/` + `ReadWriteDirectories=/var/lib/ipgate /etc /proc/sys/net` + `InaccessibleDirectories` 挖空 sudoers.d/cron 目录；`/etc/sudoers`、`/etc/crontab` 两个单文件改列进 `ReadOnlyDirectories`。systemd 升到 232 及以上后，重跑 install.sh 会删掉这个 drop-in；版本号解析不出来时不写也不删。卸载时 uninstall.sh 一并删除。
@@ -44,17 +45,15 @@ agent 要部署到任意 Linux VPS 上长期运行。default-drop 模型（ADR 0
 1. 需 root；定位二进制（`--binary` 或脚本同目录的 `ipgate-agent[-<arch>]`）。
 2. **前置检查**：`nft` 存在；探测 **ufw/firewalld** 启用 → 醒目警告（ADR 0002：default-drop 应独占，drop 裁决终局）。
 3. 装二进制 → 建 `/etc/ipgate`（写默认配置，若无）→ 建 `/var/lib/ipgate`（0700）。
-4. **防自锁**：若经 SSH 安装（`$SSH_CONNECTION`），把来源 IP 以 `/32`或`/128` 注入放行名单。
-5. 装 unit → `daemon-reload` → `enable --now`。
-6. 跑 `ipgate-agent pair` 打印首个配对码 + 指纹，引导客户端入网。
-
-幂等：已存在的配置/数据不覆盖。
+4. 全新安装从当前 `SSH_CONNECTION` 或 `SSH_CLIENT` 读取来源，以单地址加入名单。升级不自动授权，保留既有备注和到期时间。
+5. 安装 unit，重新加载并启用服务。重启后检查主进程是否稳定运行。更换二进制后若启动检查失败，尝试恢复旧程序并报错。该检查不验证远程连通性，也不回滚数据。
+6. 首次配对时打印配对码和指纹。
 
 ## 卸载脚本（uninstall.sh）职责
 
-- `disable --now` + 删 unit + `daemon-reload`。
-- `ipgate-agent uninstall`（flush `inet ipgate` 表）——**醒目提示这会拆掉防火墙**。
-- 询问是否删 `/var/lib/ipgate`、`/etc/ipgate`、二进制。
+- 停用服务、删除 unit 并重新加载 systemd。
+- 删除 `inet ipgate` 和 `ip ipgate_nat` 两张表，拆除防火墙和转发规则。
+- 清理二进制和隧道公钥。单独传 `--yes` 保留配置与数据，显式传 `--purge` 时删除。
 
 ## 构建（build-release.sh）
 
@@ -62,6 +61,6 @@ agent 要部署到任意 Linux VPS 上长期运行。default-drop 模型（ADR 0
 
 ## 影响 / 后续
 
-- 引入离线 CLI：`ipgate-agent allow/revoke <CIDR>`（写存储 + 尽力落内核）。**仅供离线/安装期**：服务运行中应走 API，否则 CLI 直接加的内核元素会被对账循环当 stale 撤掉。
+- 引入离线 CLI：`ipgate-agent allow/revoke <CIDR>`（写存储 + 尽力落内核）。**仅供离线/安装期**：服务持有数据目录写锁，运行中请走 API。
 - root 运行是 v1 取舍；后续可选「专用用户 + AmbientCapabilities=CAP_NET_ADMIN」收敛权限。
 - 加硬项（限速/锁定、审计日志，ADR 0003）仍待补。

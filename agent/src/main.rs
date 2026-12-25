@@ -99,7 +99,7 @@ enum Cmd {
     },
     /// 列出端口转发规则（存储态 + 当前解析 IP）。
     Forwards,
-    /// 新增/更新端口转发（离线写存储 + 尽力即时落地）。同 `(网卡, 监听端口)` 覆盖。
+    /// 新增/更新端口转发（离线写存储 + 尽力即时落地）。同网卡、协议和监听区间完全相同才覆盖。
     ForwardAdd {
         /// 本地监听端口或区间，如 443 或 8000-8010。
         #[arg(long)]
@@ -153,7 +153,7 @@ enum Cmd {
     /// 切换 SSH 端口暴露模式（控制台救援用）：写存储 + 立刻重建 ruleset。
     ///
     /// 自锁恢复：若误把 SSH 收成「仅名单」而当前 IP 不在名单、连不上了，从 VPS 控制台跑
-    /// `ipgate-agent ssh-expose --open` 即可放开。运行中的服务建议随后 restart 同步内存态。
+    /// `ipgate-agent ssh-expose --open` 即可放开。服务运行时会先停服，改完自动拉起。
     SshExpose {
         /// 对所有人开放 SSH（解除「仅名单」自锁）。
         #[arg(long, conflicts_with = "allowlist")]
@@ -178,7 +178,7 @@ enum Cmd {
     PrintRuleset,
     /// 显示存储条目与内核 set 当前状态。
     Status,
-    /// 卸载：flush 掉 `inet ipgate` 表。
+    /// 停服后清除 native 转发表和过滤表。
     Uninstall,
 }
 
@@ -188,7 +188,21 @@ fn main() -> Result<()> {
         .init();
 
     let cli = Cli::parse();
+    if matches!(cli.cmd, Cmd::Run { .. }) {
+        if let Err(e) = nft::bootstrap() {
+            // 仍尝试正常加载，避免临时保护失败反而阻止完整防火墙启动。
+            tracing::error!(error = %e, "启动保护不可用，继续尝试完整规则");
+        }
+    }
     let cfg = AgentConfig::load(&cli.config)?;
+    // 锁住稳定的目录 inode，state.json 本身每次保存都会被 rename 替换。
+    let _writer = match cli.cmd {
+        Cmd::Run { .. } | Cmd::Allow { .. } | Cmd::Revoke { .. } | Cmd::ForwardAdd { .. }
+        | Cmd::ForwardRm { .. } | Cmd::DnatMigrate { .. } | Cmd::Uninstall => {
+            Some(lock_writer(&cfg)?)
+        }
+        _ => None,
+    };
     // 要整表落 ruleset 的命令带上敲门参数（ADR 0012）；其余命令不必读 access key。
     let cfg = match &cli.cmd {
         // 开「仅名单」必须有敲门参数，否则会落下不带敲门的「仅名单」。
@@ -258,12 +272,14 @@ fn main() -> Result<()> {
                 )
             );
         }
-        Cmd::SshExpose { open, allowlist } => ssh_expose_cli(&cfg, open, allowlist)?,
-        Cmd::ForwardExpose { open, allowlist } => forward_expose_cli(&cfg, open, allowlist)?,
+        Cmd::SshExpose { open, allowlist } => rescue(&cfg, || ssh_expose_cli(&cfg, open, allowlist))?,
+        Cmd::ForwardExpose { open, allowlist } => rescue(&cfg, || forward_expose_cli(&cfg, open, allowlist))?,
         Cmd::Status => status(&cfg)?,
         Cmd::Uninstall => {
-            NftCli::new().flush()?;
-            println!("已删除 inet ipgate 表");
+            let nft = NftCli::new(cfg.ssh_port);
+            nft.flush_nat()?;
+            nft.flush()?;
+            println!("已删除 ip ipgate_nat 和 inet ipgate 表");
         }
     }
     Ok(())
@@ -369,7 +385,7 @@ fn allow_cli(cfg: &AgentConfig, target: &str, note: &str, ttl_secs: Option<u64>)
     )
     .map_err(|o| anyhow::anyhow!("{o}"))?;
     store.save()?;
-    let _ = NftCli::new().add(&entry);
+    let _ = NftCli::new(cfg.ssh_port).add(&entry);
     println!("已放行 {net}");
     Ok(())
 }
@@ -381,7 +397,7 @@ fn revoke_cli(cfg: &AgentConfig, target: &str) -> Result<()> {
     let mut store = Store::load(&cfg.store_path())?;
     if store.revoke_by_target(&net) {
         store.save()?;
-        let _ = NftCli::new().remove(&net);
+        let _ = NftCli::new(cfg.ssh_port).remove(&net);
         println!("已撤销 {net}");
     } else {
         println!("名单中无 {net}");
@@ -391,8 +407,7 @@ fn revoke_cli(cfg: &AgentConfig, target: &str) -> Result<()> {
 
 // ---- 端口转发 CLI（离线/装机/排障；运行中的服务请走客户端 API）----
 //
-// 与 allow/revoke 同样的离线语义：CLI 写的是**磁盘存储**，运行中的服务进程看不到，
-// 且其周期循环会以自己的内存态覆盖。本组命令仅供服务**未运行**时（装机/调试）使用。
+// 写命令与常驻服务共用状态目录锁。读命令无需停服。
 
 fn parse_port_range(s: &str) -> Result<PortRange> {
     let s = s.trim();
@@ -540,7 +555,7 @@ fn forward_add_cli(cfg: &AgentConfig, listen: &str, dest: &str, opts: ForwardOpt
         extra_targets,
         probe_port,
     };
-    ipgate_proto::validate_ports(&req.listen, &req.dest_port).map_err(|e| anyhow::anyhow!(e))?;
+    cfg.validate_forward_ports(req.proto, req.listen, req.dest_port).map_err(|e| anyhow::anyhow!(e))?;
     req.validate_targets().map_err(|e| anyhow::anyhow!(e))?;
     if req.dest_host.is_empty() {
         anyhow::bail!("目标主机为空");
@@ -577,19 +592,17 @@ fn forward_add_cli(cfg: &AgentConfig, listen: &str, dest: &str, opts: ForwardOpt
     let store = Arc::new(Mutex::new(Store::load(&cfg.store_path())?));
     let rule = {
         let mut s = store.lock_safe();
+        if s.forward_conflict(&req, None, true, netinfo::default_route_iface().as_deref()) {
+            anyhow::bail!("监听端口与另一条转发重叠");
+        }
         let r = s.add_forward(req, DeviceId(Uuid::nil()), Utc::now());
         s.save()?;
         r
     };
     // 尽力即时落地（装机期把转发拉起）。失败不致命：已写存储，服务启动会接管。
-    let nat: Arc<dyn NatBackend + Send + Sync> = Arc::new(NftCli::new());
-    match forward::apply_now(&store, &nat) {
-        Ok((_, warns)) => {
-            for w in warns {
-                eprintln!("提示: {w}");
-            }
-        }
-        Err(e) => eprintln!("已写存储，但即时落地失败（服务运行后会自动同步）: {e}"),
+    let nat: Arc<dyn NatBackend + Send + Sync> = Arc::new(NftCli::new(cfg.ssh_port));
+    if let Err(e) = forward::apply_now(&store, &nat) {
+        eprintln!("已写存储，但即时落地失败（服务运行后会自动同步）: {e}");
     }
     println!(
         "已添加转发 [{}] :{} → {}:{}",
@@ -617,7 +630,7 @@ fn forward_rm_cli(cfg: &AgentConfig, id: &str) -> Result<()> {
         println!("无此转发规则: {id}");
         return Ok(());
     }
-    let nat: Arc<dyn NatBackend + Send + Sync> = Arc::new(NftCli::new());
+    let nat: Arc<dyn NatBackend + Send + Sync> = Arc::new(NftCli::new(cfg.ssh_port));
     let _ = forward::apply_now(&store, &nat);
     println!("已删除转发 {id}");
     Ok(())
@@ -682,15 +695,12 @@ fn dnat_migrate_cli(cfg: &AgentConfig, listen: &str, iface: &str) -> Result<()> 
     let req = dnat::dnat_rule_to_add_request(&rule);
 
     // native 表达不了的映射不能迁移；目标 (网卡,端口) 已有 native 规则则拒（避免静默覆盖）。评审。
-    ipgate_proto::validate_ports(&req.listen, &req.dest_port)
+    cfg.validate_forward_ports(req.proto, req.listen, req.dest_port)
         .map_err(|e| anyhow::anyhow!("该 dnat 规则的端口映射 native 不支持，无法迁移：{e}"))?;
     let store = Arc::new(Mutex::new(Store::load(&cfg.store_path())?));
     {
         let s = store.lock_safe();
-        if s.forwards().iter().any(|f| {
-            f.iface.clone().or_else(netinfo::default_route_iface).as_deref() == Some(rule.iface.as_str())
-                && f.listen.overlaps(&rule.listen)
-        }) {
+        if s.forward_conflict(&req, None, false, netinfo::default_route_iface().as_deref()) {
             anyhow::bail!("目标 (网卡,端口) 已有 native 转发，迁移会覆盖它；请先处理后再迁移");
         }
     }
@@ -702,7 +712,7 @@ fn dnat_migrate_cli(cfg: &AgentConfig, listen: &str, iface: &str) -> Result<()> 
         s.save()?;
         r
     };
-    let nat: Arc<dyn NatBackend + Send + Sync> = Arc::new(NftCli::new());
+    let nat: Arc<dyn NatBackend + Send + Sync> = Arc::new(NftCli::new(cfg.ssh_port));
     forward::apply_now(&store, &nat).context("native 落地失败（已写存储，未撤 dnat）")?;
     // native 未解析生效则回滚僵尸规则、保留 dnat（评审：避免在 native 没生效时撤 dnat 致转发全黑）。
     if store.lock_safe().resolved_ip(new_rule.id).is_none() {
@@ -735,8 +745,9 @@ fn run(cfg: AgentConfig, interval: u64) -> Result<()> {
     let identity = noise::NoiseIdentity::load_or_generate(&cfg.data_dir)?;
     info!(noise_pubkey = %identity.public_b64(), "服务端 Noise 公钥（客户端首次配对时钉死）");
 
-    let backend: Arc<dyn NftBackend + Send + Sync> = Arc::new(NftCli::new());
-    let nat: Arc<dyn NatBackend + Send + Sync> = Arc::new(NftCli::new());
+    let cli = Arc::new(NftCli::new(cfg.ssh_port));
+    let backend: Arc<dyn NftBackend + Send + Sync> = cli.clone();
+    let nat: Arc<dyn NatBackend + Send + Sync> = cli;
     let store = Arc::new(Mutex::new(Store::load(&cfg.store_path())?));
 
     // 启动即清过期 + 全量原子重建（坐实 default-drop 与管理端口放行不变量）。
@@ -759,10 +770,7 @@ fn run(cfg: AgentConfig, interval: u64) -> Result<()> {
 
     // 端口转发：启动期解析 + 落地一次（独立 `ip ipgate_nat` 表，与上面互不相干）。
     match forward::apply_now(&store, &nat) {
-        Ok((n, warns)) => {
-            for w in &warns {
-                warn!("转发：{w}");
-            }
+        Ok((n, _)) => {
             if n > 0 {
                 info!(applied = n, "端口转发已应用");
             }
@@ -899,6 +907,9 @@ fn ssh_expose_cli(cfg: &AgentConfig, open: bool, allowlist: bool) -> Result<()> 
     };
     let mut store = Store::load(&cfg.store_path())?;
     if on {
+        if !store.entries().iter().any(|e| !e.is_expired(Utc::now())) {
+            anyhow::bail!("放行名单为空，请先放行管理来源 IP");
+        }
         if let Some(p) = cfg.public_port_covering_ssh(&store.ruleset_flags()) {
             let src = if p.from_config { "config.json" } else { "客户端添加" };
             anyhow::bail!(
@@ -912,20 +923,19 @@ fn ssh_expose_cli(cfg: &AgentConfig, open: bool, allowlist: bool) -> Result<()> 
     let before = store.ruleset_flags();
     store.set_ssh_allowlist_only(on);
     // 直接落内核（救援场景：可能没有运行中的服务来对账）。
-    let applied = nft::apply_ruleset(&NftCli::new(), &cfg.ruleset_with(store.ruleset_flags()), store.entries())?;
+    let applied = nft::apply_ruleset(&NftCli::new(cfg.ssh_port), &cfg.ruleset_with(store.ruleset_flags()), store.entries())?;
     if let nft::Gate::Rejected(e) = applied.knock {
         // 与 RPC 一致：没有敲门的「仅名单」会挡住常换网络的设备，恢复原 ruleset、不落盘。
-        nft::apply_ruleset(&NftCli::new(), &cfg.ruleset_with(before), store.entries())?;
+        nft::apply_ruleset(&NftCli::new(cfg.ssh_port), &cfg.ruleset_with(before), store.entries())?;
         anyhow::bail!("SSH 敲门规则加载失败，SSH 保持原状（常见原因：内核/nft 不支持 @th 载荷匹配或动态 set）：{e}");
     }
-    store.save()?;
+    save_exposure(cfg, &mut store)?;
     if on {
         let port = cfg.ssh_knock.as_ref().map(|k| k.port).unwrap_or_default();
         println!("已设为：SSH 端口仅放行名单内源 IP 与敲过门的已配对设备可连（敲门端口 UDP {port}，云安全组须放行）。");
     } else {
         println!("已设为：SSH 端口对所有人开放。");
     }
-    restart_service_if_running();
     Ok(())
 }
 
@@ -939,39 +949,61 @@ fn forward_expose_cli(cfg: &AgentConfig, open: bool, allowlist: bool) -> Result<
     let mut store = Store::load(&cfg.store_path())?;
     store.set_forward_allowlist_only(on);
     let gate =
-        nft::apply_ruleset(&NftCli::new(), &cfg.ruleset_with(store.ruleset_flags()), store.entries())?;
+        nft::apply_ruleset(&NftCli::new(cfg.ssh_port), &cfg.ruleset_with(store.ruleset_flags()), store.entries())?;
     if let nft::Gate::Rejected(e) = gate.gate {
         // 内核已退回无门 ruleset：不落盘开关，免得存储与内核不一致。
         anyhow::bail!(
             "转发名单门加载失败，转发保持对全网开放（常见原因：内核/nft 不支持 ct status / ct original 匹配）：{e:#}"
         );
     }
-    store.save()?;
+    save_exposure(cfg, &mut store)?;
     if on {
         println!("已设为：转发（含 Docker 映射端口）仅放行名单内源 IP 与公开端口。");
     } else {
         println!("已设为：转发对所有人开放。");
     }
-    restart_service_if_running();
     Ok(())
 }
 
-/// 服务在跑时重启它：CLI 改的是磁盘上的 state.json，服务内存里仍是旧开关，
-/// 不重启的话它下一次落盘或整表重建就会把这次改动撤销（救援白做）。
-fn restart_service_if_running() {
-    let running = std::process::Command::new("systemctl")
-        .args(["is-active", "--quiet", "ipgate-agent"])
-        .status()
-        .is_ok_and(|s| s.success());
-    if !running {
-        return;
+struct WriterLock(std::fs::File);
+
+impl Drop for WriterLock {
+    fn drop(&mut self) {
+        // 其它线程刚 fork 的子进程可能仍持有 fd，显式解锁后才可重启服务。
+        let _ = self.0.unlock();
     }
-    match std::process::Command::new("systemctl").args(["restart", "ipgate-agent"]).status() {
-        Ok(s) if s.success() => eprintln!("已重启 ipgate-agent 服务以同步新设置。"),
-        _ => eprintln!(
-            "警告：重启 ipgate-agent 失败。请手动执行 `systemctl restart ipgate-agent`，否则服务会把这次改动撤销。"
-        ),
+}
+
+fn lock_writer(cfg: &AgentConfig) -> Result<WriterLock> {
+    std::fs::create_dir_all(&cfg.data_dir)?;
+    let dir = std::fs::File::open(&cfg.data_dir)?;
+    dir.try_lock().context("无法独占状态目录：服务运行时请使用客户端，或先停止服务再执行离线操作")?;
+    Ok(WriterLock(dir))
+}
+
+/// 只有控制台救援允许自动停服，且只操作标准部署。即便修改失败也要尝试恢复服务。
+fn rescue(cfg: &AgentConfig, action: impl FnOnce() -> Result<()>) -> Result<()> {
+    let systemctl = |verb| std::process::Command::new("systemctl")
+        .args([verb, "--quiet", "ipgate-agent.service"]).status();
+    let restart = cfg.data_dir == AgentConfig::default().data_dir
+        && systemctl("is-active").is_ok_and(|s| s.success());
+    if restart && !systemctl("stop")?.success() {
+        anyhow::bail!("停止 ipgate-agent 失败，未修改状态");
     }
+    let result = lock_writer(cfg).and_then(|_guard| action());
+    if restart && !systemctl("start")?.success() {
+        anyhow::bail!("无法重新启动 ipgate-agent，请查看服务日志。设置修改结果：{result:?}");
+    }
+    result
+}
+
+fn save_exposure(cfg: &AgentConfig, store: &mut Store) -> Result<()> {
+    if let Err(e) = store.save() {
+        nft::apply_ruleset(&NftCli::new(cfg.ssh_port), &cfg.ruleset_with(store.ruleset_flags()), store.entries())
+            .with_context(|| format!("保存失败（{e}），恢复防火墙也失败"))?;
+        return Err(e);
+    }
+    Ok(())
 }
 
 fn status(cfg: &AgentConfig) -> Result<()> {
@@ -1011,7 +1043,7 @@ fn status(cfg: &AgentConfig) -> Result<()> {
         println!("  {} [{}] 到期={}", e.target, e.note, exp);
     }
 
-    match NftCli::new().list() {
+    match NftCli::new(cfg.ssh_port).list() {
         Ok(kernel) => {
             println!("内核元素：{}", kernel.len());
             for el in kernel {

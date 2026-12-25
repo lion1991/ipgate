@@ -9,7 +9,7 @@ use crate::netinfo;
 use crate::nft::{NatBackend, ResolvedForward};
 use crate::resolve;
 use crate::store::{LockExt, Store};
-use ipgate_proto::{ForwardId, ForwardRule, ForwardSource, ForwardTarget};
+use ipgate_proto::{ForwardId, ForwardRule, ForwardSource, ForwardTarget, InterfaceInfo};
 use std::collections::hash_map::DefaultHasher;
 use std::collections::HashMap;
 use std::hash::{Hash, Hasher};
@@ -28,12 +28,15 @@ static APPLY: Mutex<Option<u64>> = Mutex::new(None);
 ///
 /// - 网卡：显式 `iface`，否则默认路由网卡。
 /// - 目标 IP：解析 `target.host`，失败时回退 `prev`（上次成功 IP，动态域名兜底）。
-/// - SNAT 源：`auto` 取网卡首个 IPv4；显式 IP 若已不在网卡上则回退当前网卡 IP（IP 漂移自愈）。
+/// - SNAT 源：`auto` 按目标选路，显式 IP 必须属于本机。
 fn resolve_one(
     rule: &ForwardRule,
     target: &ForwardTarget,
     prev: Option<Ipv4Addr>,
+    interfaces: &[InterfaceInfo],
 ) -> Result<ResolvedForward, String> {
+    // 旧存储也必须满足等长映射，确保计算偏移时不溢出。
+    ipgate_proto::validate_ports(&rule.listen, &target.port)?;
     let iface = match &rule.iface {
         Some(i) => {
             // 安全闸：网卡名要被原样插进 `nft -f` 的 `iifname "{}"`，非白名单字符
@@ -44,7 +47,8 @@ fn resolve_one(
             }
             i.clone()
         }
-        None => netinfo::default_route_iface()
+        None => interfaces.iter().find(|i| i.is_default_route)
+            .map(|i| i.name.clone())
             .ok_or_else(|| "无默认路由网卡，且未指定 iface".to_string())?,
     };
 
@@ -59,16 +63,17 @@ fn resolve_one(
         return Err(format!("目标 {remote_ip} 被拒：{why}"));
     }
 
+    if !interfaces.iter().any(|i| i.name == iface) {
+        return Err(format!("入口网卡 {iface} 不存在或没有 IPv4"));
+    }
     let source_ip = match rule.source {
-        ForwardSource::Auto => netinfo::first_ipv4(&iface)
-            .ok_or_else(|| format!("网卡 {iface} 无 IPv4，无法做 SNAT 源"))?,
+        ForwardSource::Auto => netinfo::route_source(remote_ip)
+            .ok_or_else(|| format!("无法确定到 {remote_ip} 的路由源地址"))?,
         ForwardSource::Ip(ip) => {
-            if netinfo::iface_has_ipv4(&iface, ip) {
-                ip
-            } else {
-                netinfo::first_ipv4(&iface)
-                    .ok_or_else(|| format!("源 {ip} 不在网卡 {iface} 上，且该网卡无可用 IPv4"))?
+            if !interfaces.iter().any(|i| i.ipv4.contains(&ip)) {
+                return Err(format!("指定的 SNAT 源 {ip} 不在本机，跳过转发"));
             }
+            ip
         }
     };
 
@@ -103,12 +108,13 @@ fn resolve_all(
     let mut resolved = Vec::new();
     let mut new_map = HashMap::new();
     let mut warnings = Vec::new();
+    let interfaces = if rules.is_empty() { Vec::new() } else { netinfo::interfaces() };
     for (rule, sel, prev) in &rules {
         let target = rule.target(*sel).unwrap_or_else(|| ForwardTarget {
             host: rule.dest_host.clone(),
             port: rule.dest_port,
         });
-        match resolve_one(rule, &target, *prev) {
+        match resolve_one(rule, &target, *prev, &interfaces) {
             Ok(rf) => {
                 new_map.insert(rule.id, rf.remote_ip);
                 resolved.push(rf);
@@ -141,8 +147,9 @@ fn commit(
         nat.apply_nat(resolved)?;
     }
     let mut s = store.lock_safe();
-    s.set_resolved(new_map);
-    let _ = s.save();
+    if s.set_resolved(new_map) {
+        s.save().map_err(|e| e.context("转发已应用，但保存解析结果失败"))?;
+    }
     Ok(())
 }
 
@@ -166,7 +173,7 @@ pub fn mutate_and_apply<R>(
         let mut s = store.lock_safe();
         let r = f(&mut s);
         if let Err(e) = s.save() {
-            warn!(error = %e, "转发：保存失败");
+            return (r, Err(e.context("转发：保存失败")));
         }
         r
     };
@@ -182,6 +189,9 @@ fn apply_locked(
     *last = None;
     commit(store, nat, &resolved, new_map)?;
     *last = Some(hash_of(&resolved));
+    for warning in &warnings {
+        warn!("转发：{warning}");
+    }
     Ok((resolved.len(), warnings))
 }
 
@@ -196,7 +206,7 @@ fn hash_of(resolved: &[ResolvedForward]) -> u64 {
 
 /// 周期重解析循环（独立阻塞线程）：域名 IP 漂移后自动重建 nat 表。
 ///
-/// 用解析结果的 hash 跳过「无变化」的轮次，避免每 tick 都 `nft -f` 刷内核/日志。
+/// 核对解析结果和内核转发表，避免每 tick 都 `nft -f` 刷内核/日志。
 pub fn resolve_loop(store: Arc<Mutex<Store>>, nat: Nat, interval: u64) {
     loop {
         std::thread::sleep(Duration::from_secs(interval));
@@ -204,19 +214,26 @@ pub fn resolve_loop(store: Arc<Mutex<Store>>, nat: Nat, interval: u64) {
         let (resolved, new_map, warnings) = resolve_all(&store);
         let h = hash_of(&resolved);
         if Some(h) == *last {
-            continue; // 与上次落地一致，跳过
+            if resolved.is_empty() {
+                continue;
+            }
+            match nat.nat_present() {
+                Ok(true) => continue,
+                Ok(false) => warn!("转发表丢失，重新应用"),
+                Err(e) => warn!(error = %e, "无法确认转发表存在，尝试重新应用"),
+            }
         }
         match commit(&store, &nat, &resolved, new_map) {
             Ok(()) => {
                 for w in &warnings {
                     warn!("转发：{w}");
                 }
-                info!(applied = resolved.len(), "转发：解析结果变化，已重新落地");
+                info!(applied = resolved.len(), "转发：已重新应用");
                 *last = Some(h);
             }
             Err(e) => {
                 *last = None;
-                warn!(error = %e, "转发：周期落地失败（保留上次状态）");
+                warn!(error = %e, "转发：周期同步失败，下轮重试");
             }
         }
     }
@@ -248,9 +265,26 @@ mod tests {
     // 故这些断言不依赖测试机的网络/iproute2 环境，结果确定。
 
     #[test]
+    fn explicit_source_can_belong_to_another_interface() {
+        let mut r = rule(Some("eth0"), "10.9.0.2");
+        let src = Ipv4Addr::new(10, 9, 0, 1);
+        r.source = ForwardSource::Ip(src);
+        let interfaces = [
+            InterfaceInfo { name: "eth0".into(), ipv4: vec![Ipv4Addr::new(192, 0, 2, 1)], is_default_route: true },
+            InterfaceInfo { name: "wg0".into(), ipv4: vec![src], is_default_route: false },
+        ];
+        let target = r.target(0).unwrap();
+        let f = resolve_one(&r, &target, None, &interfaces).unwrap();
+        assert_eq!(f.iface, "eth0");
+        assert_eq!(f.source_ip, src);
+        assert!(resolve_one(&r, &target, None, &interfaces[..1]).is_err());
+        assert!(resolve_one(&r, &target, None, &interfaces[1..]).is_err());
+    }
+
+    #[test]
     fn resolve_one_rejects_injection_iface() {
         let r = rule(Some("eth0\"\nflush ruleset"), "1.2.3.4");
-        let err = resolve_one(&r, &r.target(0).unwrap(), None).unwrap_err();
+        let err = resolve_one(&r, &r.target(0).unwrap(), None, &[]).unwrap_err();
         assert!(err.contains("非法网卡名"), "应因网卡名被拒，实际：{err}");
     }
 
@@ -258,14 +292,14 @@ mod tests {
     fn resolve_one_rejects_loopback_target() {
         // 把转发目标设成本机环回（典型攻击：暴露 loopback-only 管理面）。
         let r = rule(Some("eth0"), "127.0.0.1");
-        let err = resolve_one(&r, &r.target(0).unwrap(), None).unwrap_err();
+        let err = resolve_one(&r, &r.target(0).unwrap(), None, &[]).unwrap_err();
         assert!(err.contains("被拒") && err.contains("环回"), "实际：{err}");
     }
 
     #[test]
     fn resolve_one_rejects_metadata_target() {
         let r = rule(Some("eth0"), "169.254.169.254");
-        let err = resolve_one(&r, &r.target(0).unwrap(), None).unwrap_err();
+        let err = resolve_one(&r, &r.target(0).unwrap(), None, &[]).unwrap_err();
         assert!(err.contains("被拒") && err.contains("链路本地"), "实际：{err}");
     }
 
@@ -274,7 +308,7 @@ mod tests {
         // 多目标规则选中的额外目标同样过禁区检查，且用它自己的端口。
         let mut r = rule(Some("eth0"), "1.2.3.4");
         r.extra_targets.push(ForwardTarget { host: "127.0.0.1".into(), port: PortRange::single(22) });
-        let err = resolve_one(&r, &r.target(1).unwrap(), None).unwrap_err();
+        let err = resolve_one(&r, &r.target(1).unwrap(), None, &[]).unwrap_err();
         assert!(err.contains("环回"), "实际：{err}");
     }
 

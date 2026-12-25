@@ -29,6 +29,33 @@ pub fn write_private(path: &std::path::Path, bytes: &[u8]) -> std::io::Result<()
     Ok(())
 }
 
+/// 同目录持久化替换。rename 是提交点，在此之前出错不会修改旧文件。
+pub fn atomic_write(path: &std::path::Path, bytes: &[u8], mode: u32) -> std::io::Result<()> {
+    use std::fs::{self, File, OpenOptions};
+    use std::io::Write;
+    use std::os::unix::fs::OpenOptionsExt;
+
+    let dir = path.parent().filter(|p| !p.as_os_str().is_empty())
+        .unwrap_or_else(|| std::path::Path::new("."));
+    let parent = File::open(dir)?;
+    let tmp = dir.join(format!(".ipgate-{}.tmp", uuid::Uuid::new_v4()));
+    let mut f = OpenOptions::new().write(true).create_new(true).mode(0o600).open(&tmp)?;
+    let result = (|| {
+        use std::os::unix::fs::PermissionsExt;
+        f.write_all(bytes)?;
+        f.set_permissions(fs::Permissions::from_mode(mode))?;
+        f.sync_all()?;
+        fs::rename(&tmp, path)
+    })();
+    if result.is_err() {
+        let _ = fs::remove_file(tmp);
+    } else if let Err(e) = parent.sync_all() {
+        // 文件已替换，不能让调用方把内存回滚成旧值。
+        tracing::error!(error = %e, path = %path.display(), "目录同步失败，异常断电时可能丢失本次写入");
+    }
+    result
+}
+
 /// 从 OpenSSH 格式（未加密）的 ed25519 私钥 PEM 中抽出 32 字节种子。
 ///
 /// 仅支持我们自己用 `ssh-keygen -t ed25519 -N ""` 生成的隧道密钥：cipher/kdf 均为 `none`、

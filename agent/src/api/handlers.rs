@@ -11,7 +11,7 @@ use crate::reconcile;
 use crate::store::{AllowError, LockExt, OpenAll, RulesetFlags};
 use chrono::Utc;
 use ipgate_proto::{
-    validate_ports, AddForwardRequest, AgentSettings, AllowRequest, Allowlist, ApiError, Device,
+    AddForwardRequest, AgentSettings, AllowRequest, Allowlist, ApiError, Device,
     DeviceId, Diff, Entry, ErrorCode, ForwardCaps, ForwardId, ForwardOrigin, ForwardRule,
     ForwardProto, ForwardView, InterfaceInfo, PortRange, PublicPort, PublicPortRequest, OPEN_ALL_MAX_SECS,
     RevokeRequest, UnifiedForwardList, UnifiedForwardView, WhoamiResponse,
@@ -139,6 +139,18 @@ fn reapply_ruleset(st: &AppState, flags: RulesetFlags, entries: &[Entry]) -> Api
     Ok(applied)
 }
 
+/// 内核已先提交。磁盘失败时 Store 会恢复旧状态，须在释放锁之前同步撤回内核变更。
+fn save_ruleset(st: &AppState, store: &mut crate::store::Store) -> ApiResult<()> {
+    if let Err(e) = store.save() {
+        if let Err(rollback) = reapply_ruleset(st, store.ruleset_flags(), store.entries()) {
+            tracing::error!(%e, ?rollback, "落盘与内核回滚均失败");
+            return Err(internal(format!("保存失败：{e}，且恢复内核规则失败，请立即检查防火墙")));
+        }
+        return Err(internal(e));
+    }
+    Ok(())
+}
+
 /// 切换 SSH 端口暴露模式并整表重建 ruleset。
 ///
 /// 开启「仅名单」前的自锁防护：名单为空必然把所有人（含发起方自己）挡在 SSH 外（连管理
@@ -184,7 +196,7 @@ pub fn set_ssh_exposure(st: &AppState, allowlist_only: bool) -> ApiResult<AgentS
             ));
         }
         store.set_ssh_allowlist_only(allowlist_only);
-        store.save().map_err(internal)?;
+        save_ruleset(st, &mut store)?;
     }
     Ok(build_settings(st))
 }
@@ -234,7 +246,7 @@ pub fn add_public_port(st: &AppState, req: PublicPortRequest) -> ApiResult<Vec<P
             reapply_ruleset(st, flags, store.entries())?;
         }
         store.set_public_ports(ports);
-        store.save().map_err(internal)?;
+        save_ruleset(st, &mut store)?;
     }
     Ok(list_public_ports(st))
 }
@@ -262,7 +274,7 @@ pub fn remove_public_port(
         let flags = RulesetFlags { public_ports: ports.clone(), ..store.ruleset_flags() };
         reapply_ruleset(st, flags, store.entries())?;
         store.set_public_ports(ports);
-        store.save().map_err(internal)?;
+        save_ruleset(st, &mut store)?;
     }
     Ok(list_public_ports(st))
 }
@@ -286,7 +298,7 @@ pub fn set_forward_exposure(st: &AppState, allowlist_only: bool) -> ApiResult<Ag
             ));
         }
         store.set_forward_allowlist_only(allowlist_only);
-        store.save().map_err(internal)?;
+        save_ruleset(st, &mut store)?;
     }
     Ok(build_settings(st))
 }
@@ -316,7 +328,7 @@ pub fn set_open_all(
         let flags = RulesetFlags { open_all: open.is_some(), ..store.ruleset_flags() };
         reapply_ruleset(st, flags, store.entries())?;
         store.set_open_all(open);
-        store.save().map_err(internal)?;
+        save_ruleset(st, &mut store)?;
     }
     Ok(build_settings(st))
 }
@@ -459,7 +471,7 @@ fn validate_forward_input(iface: &Option<String>, dest_host: &str) -> ApiResult<
 
 /// 新增 / 修改共用的入参校验：端口区间、目标、安全闸，以及与本机 dnat 规则的碰撞。
 fn check_forward_request(st: &AppState, req: &AddForwardRequest) -> ApiResult<()> {
-    validate_ports(&req.listen, &req.dest_port)
+    st.cfg.validate_forward_ports(req.proto, req.listen, req.dest_port)
         .map_err(|e| ApiError::new(ErrorCode::BadRequest, e))?;
     if req.dest_host.trim().is_empty() {
         return Err(ApiError::new(ErrorCode::BadRequest, "目标主机为空"));
@@ -495,6 +507,9 @@ pub fn add_forward(st: &AppState, by: DeviceId, req: AddForwardRequest) -> ApiRe
     let now = Utc::now();
     let rule = {
         let mut store = st.store.lock_safe();
+        if store.forward_conflict(&req, None, true, crate::netinfo::default_route_iface().as_deref()) {
+            return Err(ApiError::new(ErrorCode::Conflict, "监听端口与另一条转发重叠"));
+        }
         let rule = store.add_forward(req, by, now);
         store.save().map_err(internal)?;
         rule
@@ -514,21 +529,13 @@ fn rule_by_id(store: &crate::store::Store, id: ForwardId) -> Option<ForwardRule>
     store.find_forward(id).cloned()
 }
 
-/// 原地修改一条 native 转发（id 不变）。与其它 native 规则 (有效网卡, 监听端口) 重叠则拒：
-/// 新增路径按 (iface, listen) 去重会静默覆盖，编辑时那等于悄悄删掉另一条。
+/// 编辑不得覆盖其它规则，TCP 和 UDP 可以在同一网卡使用同一端口。
 pub fn update_forward(st: &AppState, id: ForwardId, req: AddForwardRequest) -> ApiResult<ForwardView> {
     check_forward_request(st, &req)?;
 
     let rule = {
         let mut store = st.store.lock_safe();
-        let default_iface = crate::netinfo::default_route_iface();
-        let eff = |i: &Option<String>| i.clone().or_else(|| default_iface.clone());
-        let target = eff(&req.iface);
-        let clash = store
-            .forwards()
-            .iter()
-            .any(|f| f.id != id && eff(&f.iface) == target && f.listen.overlaps(&req.listen));
-        if clash {
+        if store.forward_conflict(&req, Some(id), false, crate::netinfo::default_route_iface().as_deref()) {
             return Err(ApiError::new(ErrorCode::Conflict, "监听端口与另一条转发重叠"));
         }
         let rule = store
@@ -591,7 +598,7 @@ pub fn migrate_dnat_forward(st: &AppState, by: DeviceId, key: &str) -> ApiResult
     let req = crate::dnat::dnat_rule_to_add_request(&rule);
 
     // dnat 允许、但 native 表达不了的映射（如单监听→目标区间）不能迁移。
-    validate_ports(&req.listen, &req.dest_port).map_err(|e| {
+    st.cfg.validate_forward_ports(req.proto, req.listen, req.dest_port).map_err(|e| {
         ApiError::new(
             ErrorCode::BadRequest,
             format!("该 dnat 规则的端口映射 native 不支持，无法迁移：{e}"),
@@ -600,25 +607,13 @@ pub fn migrate_dnat_forward(st: &AppState, by: DeviceId, key: &str) -> ApiResult
     // 防御性：dnat conf 里的网卡名/字面量目标同样过安全闸（正常都是真网卡名，恒通过）。
     validate_forward_input(&req.iface, &req.dest_host)?;
 
-    // 目标 (网卡,端口) 已有 native 转发则拒——否则 store.add_forward 会静默覆盖它。
-    {
-        let store = st.store.lock_safe();
-        let clobbers = store.forwards().iter().any(|f| {
-            effective_iface(&f.iface).as_deref() == Some(rule.iface.as_str())
-                && f.listen.overlaps(&rule.listen)
-        });
-        if clobbers {
-            return Err(ApiError::new(
-                ErrorCode::Conflict,
-                "目标 (网卡,端口) 已有 native 转发，迁移会覆盖它；请先处理后再迁移",
-            ));
-        }
-    }
-
-    // 先建 native(-90)（dnat(-100) 仍先匹配→零抖动）。
+    // 检查与新增在同一把锁内，避免迁移覆盖并发添加的规则。
     let now = Utc::now();
     let new_rule = {
         let mut store = st.store.lock_safe();
+        if store.forward_conflict(&req, None, false, crate::netinfo::default_route_iface().as_deref()) {
+            return Err(ApiError::new(ErrorCode::Conflict, "已有转发与待迁移端口重叠"));
+        }
         let r = store.add_forward(req, by, now);
         store.save().map_err(internal)?;
         r

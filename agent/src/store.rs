@@ -130,12 +130,13 @@ impl std::fmt::Display for AllowError {
 pub struct Store {
     path: PathBuf,
     state: State,
+    committed: State,
 }
 
 impl Store {
     /// 加载；文件不存在时返回空存储。
     pub fn load(path: &Path) -> Result<Self> {
-        let state = if path.exists() {
+        let state = if path.try_exists()? {
             let text = std::fs::read_to_string(path)
                 .with_context(|| format!("读取存储失败: {}", path.display()))?;
             serde_json::from_str(&text).with_context(|| format!("解析存储失败: {}", path.display()))?
@@ -144,19 +145,28 @@ impl Store {
         };
         Ok(Self {
             path: path.to_path_buf(),
+            committed: state.clone(),
             state,
         })
     }
 
-    /// 原子写盘（temp + rename）。
-    pub fn save(&self) -> Result<()> {
+    /// 调用方在同一把锁内修改并保存。失败时恢复上次成功保存的状态，后续握手也不会重写失败的变更。
+    pub fn save(&mut self) -> Result<()> {
+        let result = self.persist();
+        if result.is_ok() {
+            self.committed.clone_from(&self.state);
+        } else {
+            self.state.clone_from(&self.committed);
+        }
+        result
+    }
+
+    fn persist(&self) -> Result<()> {
         if let Some(dir) = self.path.parent() {
             std::fs::create_dir_all(dir)
                 .with_context(|| format!("创建目录失败: {}", dir.display()))?;
         }
-        let tmp = self.path.with_extension("json.tmp");
-        std::fs::write(&tmp, serde_json::to_vec_pretty(&self.state)?)?;
-        std::fs::rename(&tmp, &self.path)?;
+        crate::util::atomic_write(&self.path, &serde_json::to_vec_pretty(&self.state)?, 0o600)?;
         Ok(())
     }
 
@@ -317,7 +327,24 @@ impl Store {
         self.state.forwards.iter().find(|f| f.id == id)
     }
 
-    /// 新增转发；同 `(iface, listen)` 的旧规则被覆盖（避免同端口多条冲突的 DNAT）。
+    /// 新增允许精确覆盖同协议的同一监听项。编辑和迁移不得覆盖其他条目。
+    pub fn forward_conflict(
+        &self,
+        req: &AddForwardRequest,
+        editing: Option<ForwardId>,
+        allow_replace: bool,
+        default_iface: Option<&str>,
+    ) -> bool {
+        use ipgate_proto::ForwardProto::Both;
+        self.forwards().iter().any(|f| {
+            Some(f.id) != editing
+                && (f.proto == Both || req.proto == Both || f.proto == req.proto)
+                && f.iface.as_deref().or(default_iface) == req.iface.as_deref().or(default_iface)
+                && f.listen.overlaps(&req.listen)
+                && !(allow_replace && f.proto == req.proto && f.iface == req.iface && f.listen == req.listen)
+        })
+    }
+
     pub fn add_forward(
         &mut self,
         req: AddForwardRequest,
@@ -342,7 +369,7 @@ impl Store {
             .state
             .forwards
             .iter()
-            .filter(|f| f.iface == rule.iface && f.listen == rule.listen)
+            .filter(|f| f.proto == rule.proto && f.iface == rule.iface && f.listen == rule.listen)
             .map(|f| f.id)
             .collect();
         for id in replaced {
@@ -351,7 +378,7 @@ impl Store {
         }
         self.state
             .forwards
-            .retain(|f| !(f.iface == rule.iface && f.listen == rule.listen));
+            .retain(|f| !(f.proto == rule.proto && f.iface == rule.iface && f.listen == rule.listen));
         self.state.forwards.push(rule.clone());
         self.state.forward_revision += 1;
         rule
@@ -434,8 +461,12 @@ impl Store {
     }
 
     /// 整体替换解析缓存（调用方已把「解析失败时沿用旧值」合并进 map）。
-    pub fn set_resolved(&mut self, map: HashMap<ForwardId, Ipv4Addr>) {
+    pub fn set_resolved(&mut self, map: HashMap<ForwardId, Ipv4Addr>) -> bool {
+        if self.state.resolved == map {
+            return false;
+        }
         self.state.resolved = map;
+        true
     }
 
     /// 删除所有已过期条目，返回被删目标。
@@ -490,6 +521,23 @@ mod tests {
         // 用 uuid 拼唯一临时路径，避免并行测试碰撞。
         let p = std::env::temp_dir().join(format!("ipgate-test-{}.json", EntryId::new()));
         Store::load(&p).unwrap()
+    }
+
+    #[test]
+    fn failed_save_restores_committed_state() {
+        let mut s = temp_store();
+        let by = DeviceId::new();
+        s.allow(req("192.0.2.1/32"), by, Utc::now()).unwrap();
+        s.save().unwrap();
+        let original = s.path.clone();
+        s.path = original.join("no-such-child");
+        s.allow(req("192.0.2.2/32"), by, Utc::now()).unwrap();
+        s.set_ssh_allowlist_only(true);
+        assert!(s.save().is_err());
+        assert_eq!(s.revision(), 1);
+        assert_eq!(s.entries().len(), 1);
+        assert!(!s.ruleset_flags().ssh_allowlist_only);
+        std::fs::remove_file(original).unwrap();
     }
 
     #[test]
@@ -624,6 +672,37 @@ mod tests {
             extra_targets: Vec::new(),
             probe_port: None,
         }
+    }
+
+    #[test]
+    fn forward_conflicts_require_overlapping_protocol_and_effective_interface() {
+        use ipgate_proto::ForwardProto;
+        let mut s = temp_store();
+        let t = s.add_forward(fwd_req(443, "a.test", None), DeviceId::new(), Utc::now());
+        let mut r = fwd_req(443, "b.test", Some("eth0"));
+        let conflict = |r: &AddForwardRequest| s.forward_conflict(r, None, true, Some("eth0"));
+        assert!(conflict(&r));
+        r.proto = ForwardProto::Udp;
+        assert!(!conflict(&r));
+        r.proto = ForwardProto::Both;
+        r.listen.start = 440;
+        assert!(conflict(&r));
+        assert!(!s.forward_conflict(&r, Some(t.id), false, Some("eth0")));
+        r.iface = Some("eth1".into());
+        assert!(!conflict(&r));
+    }
+
+    #[test]
+    fn tcp_and_udp_on_the_same_port_are_independent() {
+        use ipgate_proto::ForwardProto;
+        let mut s = temp_store();
+        let by = DeviceId::new();
+        let tcp = s.add_forward(fwd_req(443, "a.test", None), by, Utc::now());
+        let mut udp = fwd_req(443, "b.test", None);
+        udp.proto = ForwardProto::Udp;
+        s.add_forward(udp, by, Utc::now());
+        assert_eq!(s.forwards().len(), 2);
+        assert_eq!(s.forwards()[0].id, tcp.id);
     }
 
     #[test]

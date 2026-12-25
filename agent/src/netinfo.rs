@@ -29,7 +29,10 @@ pub fn default_route_iface() -> Option<String> {
 /// 枚举所有带 IPv4 的网卡（含其 IPv4 列表与是否默认路由网卡）。
 pub fn interfaces() -> Vec<InterfaceInfo> {
     let default = default_route_iface();
-    let out = match Command::new("ip").args(["-o", "-4", "addr", "show"]).output() {
+    let out = match Command::new("ip")
+        .args(["-o", "-4", "addr", "show"])
+        .output()
+    {
         Ok(o) => o,
         Err(_) => return Vec::new(),
     };
@@ -41,7 +44,8 @@ pub fn interfaces() -> Vec<InterfaceInfo> {
         if toks.len() < 4 {
             continue;
         }
-        let ifname = toks[1].to_string();
+        // veth / VLAN 常显示为 eth0@if3，nft 与路由使用实际网卡名。
+        let ifname = toks[1].split('@').next().unwrap_or(toks[1]).to_string();
         if let Some(pos) = toks.iter().position(|&t| t == "inet") {
             if let Some(ipcidr) = toks.get(pos + 1) {
                 if let Some(ip) = ipcidr
@@ -63,21 +67,22 @@ pub fn interfaces() -> Vec<InterfaceInfo> {
         .collect()
 }
 
-/// 取某网卡的首个 IPv4（`source=auto` 的 SNAT 源）。
-pub fn first_ipv4(iface: &str) -> Option<Ipv4Addr> {
-    interfaces()
-        .into_iter()
-        .find(|i| i.name == iface)
-        .and_then(|i| i.ipv4.into_iter().next())
+/// 让内核按目标选首选源地址，包括隧道、策略路由和带 src 的路由。
+pub fn route_source(target: Ipv4Addr) -> Option<Ipv4Addr> {
+    let out = Command::new("ip")
+        .args(["-4", "route", "get", &target.to_string()])
+        .output()
+        .ok()?;
+    if !out.status.success() {
+        return None;
+    }
+    route_src(&String::from_utf8_lossy(&out.stdout))
 }
 
-/// 某网卡是否持有给定 IPv4（校验显式指定的 source）。
-pub fn iface_has_ipv4(iface: &str, ip: Ipv4Addr) -> bool {
-    interfaces()
-        .into_iter()
-        .find(|i| i.name == iface)
-        .map(|i| i.ipv4.contains(&ip))
-        .unwrap_or(false)
+fn route_src(route: &str) -> Option<Ipv4Addr> {
+    let mut fields = route.split_whitespace();
+    fields.find(|&f| f == "src")?;
+    fields.next()?.parse().ok()
 }
 
 /// 开启 IPv4 转发：运行时立即生效 + 写 sysctl.d 持久化（重启后仍在）。
@@ -92,4 +97,20 @@ pub fn ensure_ip_forward() -> Result<()> {
         tracing::warn!(error = %e, path = dropin, "写 sysctl 持久化失败（运行时已生效，重启可能丢失）");
     }
     Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn source_is_selected_by_destination_route() {
+        let via = "10.9.0.2 via 10.9.0.254 dev eth1 src 10.9.0.1 uid 0\n    cache";
+        assert_eq!(route_src(via), Some(Ipv4Addr::new(10, 9, 0, 1)));
+        assert_eq!(
+            route_src("10.9.0.2 dev wg0 src 10.66.0.1"),
+            Some(Ipv4Addr::new(10, 66, 0, 1))
+        );
+        assert_eq!(route_src("unreachable 10.9.0.2"), None);
+    }
 }

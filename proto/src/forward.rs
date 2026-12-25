@@ -1,7 +1,7 @@
 //! 端口转发（DNAT/SNAT）规则类型。
 //!
 //! 落地见 agent `nft::nat`：写入**独立**的 `ip ipgate_nat` 表，与放行名单的
-//! `inet ipgate` 表完全隔离——转发逻辑出错也碰不到管理端口的 bootstrap 不变量。
+//! `inet ipgate` 表分离。DNAT 在 input 前执行，须主动保留 SSH 管理端口。
 //! v1 仅 IPv4。语义对齐经典的 `本地端口>网卡>目标:目标端口>源`：本机 `listen`
 //! 收到的包 DNAT 到 `dest_host:dest_port`，回程按 `source` 做 SNAT。
 
@@ -36,7 +36,7 @@ impl ForwardProto {
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case", tag = "kind", content = "ip")]
 pub enum ForwardSource {
-    /// 自动取出口网卡的首个 IPv4（IP 漂移时跟随）。
+    /// 自动取到目标的路由首选源 IPv4（IP 漂移时跟随）。
     #[default]
     Auto,
     /// 指定源 IPv4。

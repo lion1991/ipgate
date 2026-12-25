@@ -211,9 +211,10 @@ impl DnatAdapter {
     /// 原子写 conf：tmp + rename（与 dnat 同语义）。调用方须已持 conf.lock。
     fn write_conf_atomic(&self, text: &str) -> Result<()> {
         let path = self.conf_path();
-        let tmp = path.with_extension("tmp");
-        std::fs::write(&tmp, text).with_context(|| format!("写 {} 失败", tmp.display()))?;
-        std::fs::rename(&tmp, &path).with_context(|| format!("rename 到 {} 失败", path.display()))?;
+        use std::os::unix::fs::PermissionsExt;
+        let mode = std::fs::metadata(&path).map(|m| m.permissions().mode() & 0o777).unwrap_or(0o600);
+        crate::util::atomic_write(&path, text.as_bytes(), mode)
+            .with_context(|| format!("写 {} 失败", path.display()))?;
         Ok(())
     }
 }

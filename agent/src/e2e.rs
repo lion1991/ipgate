@@ -16,6 +16,19 @@ use std::sync::atomic::Ordering;
 use std::sync::{Arc, Mutex};
 use tokio::net::{TcpListener, TcpStream};
 
+#[test]
+fn state_writer_lock_is_exclusive_and_released_on_drop() {
+    let cfg = AgentConfig {
+        data_dir: std::env::temp_dir().join(format!("ipgate-lock-{}", to_hex(&random_bytes::<8>()))),
+        ..AgentConfig::default()
+    };
+    let first = crate::lock_writer(&cfg).unwrap();
+    assert!(crate::lock_writer(&cfg).is_err());
+    drop(first);
+    drop(crate::lock_writer(&cfg).unwrap());
+    std::fs::remove_dir(cfg.data_dir).unwrap();
+}
+
 /// 内存版 nft 后端。
 #[derive(Default)]
 struct MockNft {
@@ -81,6 +94,9 @@ impl NatBackend for MockNat {
     fn apply_nat(&self, forwards: &[ResolvedForward]) -> anyhow::Result<()> {
         *self.applied.lock().unwrap() = forwards.to_vec();
         Ok(())
+    }
+    fn nat_present(&self) -> anyhow::Result<bool> {
+        Ok(!self.applied.lock().unwrap().is_empty())
     }
     fn flush_nat(&self) -> anyhow::Result<()> {
         self.applied.lock().unwrap().clear();
@@ -862,6 +878,31 @@ async fn revoke_covered_legacy_entry() {
 
 fn applied_open_all(srv: &Server) -> bool {
     srv.backend.applied_cfg.lock().unwrap().as_ref().unwrap().open_all
+}
+
+#[tokio::test]
+async fn failed_save_reverts_kernel_and_settings() {
+    let srv = spawn().await;
+    let (key, _) = gen_device();
+    let mut cli = connect_with(&srv, &key, HandshakeHello {
+        pairing_code: Some(new_code(&srv)), device_name: None,
+    }).await.unwrap();
+    let path = srv.data_dir.join("state.json");
+    std::fs::rename(&path, srv.data_dir.join("backup")).unwrap();
+    std::fs::create_dir(&path).unwrap();
+    let request = RpcRequest::SetOpenAll { enabled: true, duration_secs: None };
+    expect_code(&mut cli, request, ErrorCode::Internal).await;
+    let settings: AgentSettings = cli.ok(RpcRequest::GetSettings).await;
+    assert_eq!(settings.open_all, Some(false));
+    assert!(!applied_open_all(&srv));
+    // 保存失败后再试，原设备仍须在内存授权列表中。
+    let devices: Vec<Device> = cli.ok(RpcRequest::ListDevices).await;
+    for _ in 0..2 {
+        expect_code(&mut cli, RpcRequest::RevokeDevice(devices[0].id), ErrorCode::Internal).await;
+    }
+    let still_authorized: Vec<Device> = cli.ok(RpcRequest::ListDevices).await;
+    assert_eq!(still_authorized[0].id, devices[0].id);
+    std::fs::remove_dir_all(&srv.data_dir).unwrap();
 }
 
 #[tokio::test]

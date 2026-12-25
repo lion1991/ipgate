@@ -171,13 +171,9 @@ pub fn reset_root_password(password: &str) -> Result<()> {
 /// 原子写（temp + rename），保留原文件权限。
 fn write_atomic(path: &str, content: &str) -> Result<()> {
     let p = std::path::Path::new(path);
-    let tmp = p.with_extension("ipgate.tmp");
-    std::fs::write(&tmp, content)?;
-    // 尽力沿用原文件权限（sshd_config 通常 0644，root 拥有）。
-    if let Ok(meta) = std::fs::metadata(p) {
-        let _ = std::fs::set_permissions(&tmp, meta.permissions());
-    }
-    std::fs::rename(&tmp, p)?;
+    use std::os::unix::fs::PermissionsExt;
+    let mode = std::fs::metadata(p)?.permissions().mode() & 0o777;
+    crate::util::atomic_write(p, content.as_bytes(), mode)?;
     Ok(())
 }
 

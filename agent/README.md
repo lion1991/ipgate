@@ -10,11 +10,13 @@ systemd、nftables（有 `nft` 命令）、root。正在运行的 ufw / firewall
 > ⚠️ **装之前先看**：装完后整台主机**默认拒绝入站**，只放行这几类：
 > - SSH 端口：自动探测，无条件放行，不会把你锁在外面；
 > - 已建立的连接；
-> - 放行名单里的 IP：安装时会把你当前的 SSH 来源 IP 加进去；
+> - 放行名单里的 IP：首次安装时会加入当前会话能识别到的 SSH 来源 IP；
 > - 公开端口：对所有 IP 开放的端口。
 >
 > 本机对外提供的服务（网站 80/443 等）装完后要加进公开端口，否则会被挡掉。可以在客户端里加，或写进
 > `/etc/ipgate/config.json` 的 `public_tcp` / `public_udp` 后 `systemctl restart ipgate-agent`。
+> 例如开放 TCP 80 和 443，写作 `"public_tcp": [{"start":80,"end":80},{"start":443,"end":443}]`。单个端口也要写起止值。
+> 重启前保留当前 SSH 会话。冷启动时若配置、密钥或状态损坏，启动保护会拒绝新的外部连接（含 SSH）。此时请从主机控制台查看 `journalctl -u ipgate-agent`，修复文件后重启服务。
 > 全新安装还会开启[转发名单门](#部署细节adr-0004)：端口转发和 Docker `-p` 映射的端口同样只对名单内 IP 和公开端口开放。
 
 **一键安装**：
@@ -48,11 +50,11 @@ sudo ipgate-agent pair --qr --host <服务器地址>   # 生成含隧道凭据�
 
 检查状态：`systemctl status ipgate-agent`、`sudo ipgate-agent status`、`sudo nft list table inet ipgate`。
 
-**升级**：`sudo ipgate-update`。它会记住安装时的下载源，原地升级，配置、名单和已配对设备都保留；参数透传给 install.sh
-（如 `--version vX.Y.Z`）。
+**首次安装**时，脚本只从当前会话的 `SSH_CONNECTION` 或 `SSH_CLIENT` 读取管理来源。sudo 清除这些变量时可用 `--allow <IP>` 指定。
 
-**卸载**：运行 release 包里或仓库 `agent/deploy/` 下的 `sudo ./uninstall.sh`。它会停掉服务、拆掉 ipgate 的防火墙规则、
-删除二进制和隧道公钥；配置与数据（`/etc/ipgate`、`/var/lib/ipgate`）会询问是否删除，`--purge` 直接删。
+**升级**用 `sudo ipgate-update`，沿用安装时的下载源，可传 `--version vX.Y.Z`。默认保留配置、名单和已配对设备，不自动添加管理来源或延长临时放行。若新程序启动检查失败，脚本会尝试恢复旧二进制并返回失败。配置和数据不会随之回滚。
+
+**卸载**用 release 包里或仓库 `agent/deploy/` 下的 `sudo ./uninstall.sh`。它会停掉服务、拆掉 ipgate 的防火墙和转发规则、删除二进制和隧道公钥。交互时询问是否删除配置与数据（`/etc/ipgate`、`/var/lib/ipgate`）。单独传 `--yes` 保留数据，`--purge` 才会直接删除。
 
 **进不去了怎么办**：SSH 端口默认对所有 IP 开放，不会因为名单锁死。如果开了「SSH 仅名单可连」又连不上，
 从云厂商控制台登录执行 `sudo ipgate-agent ssh-expose --open` 恢复。
@@ -103,10 +105,10 @@ ipgate-agent --config <path> ssh-expose --open       # SSH 端口对所有人开
 ipgate-agent --config <path> ssh-expose --allowlist  # SSH 端口仅放行名单内源 IP 与敲过门的已配对设备可连（ADR 0012）
 ipgate-agent --config <path> forward-expose --allowlist  # 转发（含 Docker 映射）仅放行名单内源 IP 与公开端口（ADR 0008）
 ipgate-agent --config <path> forward-expose --open       # 转发对所有人开放（控制台救援）
-# ssh-expose / forward-expose 成功后，若服务在运行会自动 systemctl restart，免得服务内存里的旧开关把改动撤销
+# ssh-expose / forward-expose 使用默认数据目录且服务运行时，会先停服务再修改，随后尝试恢复服务
 ipgate-agent --config <path> print-ruleset   # 打印将应用的 nft ruleset（不改内核，便于审计）
 ipgate-agent status                          # 存储条目 + 内核 set 状态
-ipgate-agent uninstall                       # flush 掉 inet ipgate 表
+ipgate-agent uninstall                       # 需先停服务，删除 inet ipgate 和 ip ipgate_nat 两张表
 ```
 
 ## 部署细节（ADR 0004）

@@ -1,8 +1,6 @@
 //! 端口转发 nftables 渲染（独立 `ip ipgate_nat` 表）。纯函数，可单测。
 //!
-//! 与 `ruleset.rs`（`inet ipgate` 放行名单表）**刻意分离**：两张表互不引用，
-//! 转发的 DNAT/SNAT 逻辑就算渲染出错、被 `delete table` 重建，也碰不到
-//! `inet ipgate` 里的管理端口放行不变量（ADR 0002/0003）。
+//! DNAT 先于 input，必须在本表保留 SSH 入口，不能只靠放行名单表。
 //!
 //! 优先级用**数字**而非 `dstnat`/`srcnat`/`filter` 命名：命名优先级要 nft 0.9+，
 //! 数字在 el7 的 0.8 也认（与 `ruleset.rs` 的兼容口径一致）。
@@ -42,7 +40,7 @@ fn port_spec(p: &PortRange) -> String {
 ///
 /// `table; delete table; table {…}` 是 nftables 标准幂等重置惯用法，整份在一个
 /// 事务里，因此转发规则整体原子切换、无中间窗口。
-pub fn render_nat_apply(forwards: &[ResolvedForward]) -> String {
+pub fn render_nat_apply(forwards: &[ResolvedForward], ssh_port: u16) -> String {
     let t = table();
     let mut s = String::new();
     s.push_str(&format!("table {t}\n"));
@@ -52,28 +50,55 @@ pub fn render_nat_apply(forwards: &[ResolvedForward]) -> String {
     // prerouting：DNAT —— 本机入向包改写目的地址/端口到远端。
     s.push_str("    chain prerouting {\n");
     s.push_str("        type nat hook prerouting priority -90; policy accept;\n");
+    // 同时保护旧规则、全端口转发和 dnat 迁移。accept 只结束本链，input 仍决定能否访问 SSH。
+    s.push_str(&format!("        tcp dport {ssh_port} accept\n"));
     for f in forwards {
         for proto in f.proto.l4_protos() {
-            s.push_str(&format!(
-                "        iifname \"{iface}\" {proto} dport {lport} dnat to {ip}:{dport}\n",
-                iface = f.iface,
-                lport = port_spec(&f.listen),
-                ip = f.remote_ip,
-                dport = port_spec(&f.dest_port),
-            ));
+            let prefix = format!("        iifname \"{}\" {proto} dport", f.iface);
+            let ip = f.remote_ip;
+            let dest = f.dest_port;
+            if dest.start == dest.end {
+                s.push_str(&format!(
+                    "{prefix} {} dnat to {ip}:{}\n",
+                    port_spec(&f.listen),
+                    dest.start
+                ));
+            } else if f.listen == dest {
+                s.push_str(&format!("{prefix} {} dnat to {ip}\n", port_spec(&f.listen)));
+            } else {
+                // nft 的目标区间是端口池。显式按偏移映射，分块限制单条 map 的大小。
+                let mut start = f.listen.start;
+                loop {
+                    let end = start.saturating_add(511).min(f.listen.end);
+                    let entries = (start..=end)
+                        .map(|p| format!("{p} : {}", dest.start + (p - f.listen.start)))
+                        .collect::<Vec<_>>()
+                        .join(", ");
+                    let range = port_spec(&PortRange { start, end });
+                    s.push_str(&format!(
+                        "{prefix} {range} dnat to {ip} : {proto} dport map {{ {entries} }}\n"
+                    ));
+                    if end == f.listen.end {
+                        break;
+                    }
+                    start = end + 1;
+                }
+            }
         }
     }
     s.push_str("    }\n");
 
-    // postrouting：SNAT —— 回程出向包改写源地址为 source_ip，保证回包能找回本机。
+    // 同一目标也可能由本机直连或被不同入口转发。先匹配协议，nft 才能推断原端口类型。
     s.push_str("    chain postrouting {\n");
     s.push_str("        type nat hook postrouting priority 110; policy accept;\n");
     for f in forwards {
         for proto in f.proto.l4_protos() {
             s.push_str(&format!(
-                "        ip daddr {ip} {proto} dport {dport} snat to {src}\n",
+                "        iifname \"{iface}\" ip daddr {ip} {proto} dport {dport} ct status dnat ct original proto-dst {listen} snat to {src}\n",
                 ip = f.remote_ip,
                 dport = port_spec(&f.dest_port),
+                iface = f.iface,
+                listen = port_spec(&f.listen),
                 src = f.source_ip,
             ));
         }
@@ -127,18 +152,21 @@ mod tests {
 
     #[test]
     fn single_port_tcp_renders_all_three_chains() {
-        let s = render_nat_apply(&[rf(
-            ForwardProto::Tcp,
-            PortRange::single(443),
-            PortRange::single(8443),
-        )]);
+        let s = render_nat_apply(
+            &[rf(
+                ForwardProto::Tcp,
+                PortRange::single(443),
+                PortRange::single(8443),
+            )],
+            22,
+        );
         assert!(s.contains("table ip ipgate_nat {"));
         // 优先级刻意错开 dnat 的 -100/100（ADR 0006 排空模型）。
         assert!(s.contains("type nat hook prerouting priority -90"));
         assert!(s.contains("type nat hook postrouting priority 110"));
         assert!(s.contains("type filter hook forward priority 0"));
         assert!(s.contains("iifname \"eth0\" tcp dport 443 dnat to 10.0.0.9:8443"));
-        assert!(s.contains("ip daddr 10.0.0.9 tcp dport 8443 snat to 192.168.1.5"));
+        assert!(s.contains("ip daddr 10.0.0.9 tcp dport 8443 ct status dnat ct original proto-dst 443 snat to 192.168.1.5"));
         assert!(s.contains("iifname \"eth0\" ip daddr 10.0.0.9 tcp dport 8443 ct state new accept"));
         // 幂等重置惯用法
         assert!(s.contains("delete table ip ipgate_nat"));
@@ -147,45 +175,106 @@ mod tests {
     }
 
     #[test]
+    fn management_port_precedes_all_dnat() {
+        let all = PortRange {
+            start: 1,
+            end: 65535,
+        };
+        let s = render_nat_apply(&[rf(ForwardProto::Both, all, all)], 22222);
+        let guard = s.find("tcp dport 22222 accept").unwrap();
+        assert!(guard < s.find("dnat to").unwrap());
+        assert!(s.contains("udp dport 1-65535 dnat to 10.0.0.9"));
+        assert!(!s.contains("udp dport 22222 accept"));
+        assert!(s.len() < 2000);
+    }
+
+    #[test]
     fn both_proto_renders_tcp_and_udp() {
-        let s = render_nat_apply(&[rf(
-            ForwardProto::Both,
-            PortRange::single(53),
-            PortRange::single(53),
-        )]);
+        let s = render_nat_apply(
+            &[rf(
+                ForwardProto::Both,
+                PortRange::single(53),
+                PortRange::single(53),
+            )],
+            22,
+        );
         assert!(s.contains("tcp dport 53 dnat to 10.0.0.9:53"));
         assert!(s.contains("udp dport 53 dnat to 10.0.0.9:53"));
     }
 
     #[test]
-    fn port_range_rendered_with_dash() {
-        let s = render_nat_apply(&[rf(
-            ForwardProto::Tcp,
-            PortRange { start: 8000, end: 8010 },
-            PortRange { start: 9000, end: 9010 },
-        )]);
-        assert!(s.contains("tcp dport 8000-8010 dnat to 10.0.0.9:9000-9010"));
-        assert!(s.contains("ip daddr 10.0.0.9 tcp dport 9000-9010 snat to 192.168.1.5"));
+    fn shifted_range_maps_by_offset() {
+        let s = render_nat_apply(
+            &[rf(
+                ForwardProto::Tcp,
+                PortRange {
+                    start: 8000,
+                    end: 8010,
+                },
+                PortRange {
+                    start: 9000,
+                    end: 9010,
+                },
+            )],
+            22,
+        );
+        for port in 8000..=8010 {
+            assert!(s.contains(&format!("{port} : {}", port + 1000)));
+        }
+        assert!(!s.contains("dnat to 10.0.0.9:9000-9010"));
+        assert!(s.contains("ip daddr 10.0.0.9 tcp dport 9000-9010 ct status dnat ct original proto-dst 8000-8010 snat to 192.168.1.5"));
+    }
+
+    #[test]
+    fn map_chunks_cover_last_port_without_wraparound() {
+        let s = render_nat_apply(
+            &[rf(
+                ForwardProto::Both,
+                PortRange {
+                    start: 65023,
+                    end: 65535,
+                },
+                PortRange {
+                    start: 65022,
+                    end: 65534,
+                },
+            )],
+            22,
+        );
+        for proto in ["tcp", "udp"] {
+            assert!(s.contains(&format!("{proto} dport 65023-65534 dnat")));
+            assert!(s.contains(&format!("{proto} dport 65535 dnat")));
+        }
+        assert_eq!(s.matches("65535 : 65534").count(), 2);
     }
 
     #[test]
     fn range_to_single_dest() {
-        let s = render_nat_apply(&[rf(
-            ForwardProto::Udp,
-            PortRange { start: 7000, end: 7005 },
-            PortRange::single(7000),
-        )]);
+        let s = render_nat_apply(
+            &[rf(
+                ForwardProto::Udp,
+                PortRange {
+                    start: 7000,
+                    end: 7005,
+                },
+                PortRange::single(7000),
+            )],
+            22,
+        );
         assert!(s.contains("udp dport 7000-7005 dnat to 10.0.0.9:7000"));
     }
 
     #[test]
     fn flush_is_idempotent_delete() {
-        assert_eq!(render_nat_flush(), "table ip ipgate_nat\ndelete table ip ipgate_nat\n");
+        assert_eq!(
+            render_nat_flush(),
+            "table ip ipgate_nat\ndelete table ip ipgate_nat\n"
+        );
     }
 
     #[test]
     fn empty_forwards_still_valid_table() {
-        let s = render_nat_apply(&[]);
+        let s = render_nat_apply(&[], 22);
         assert!(s.contains("table ip ipgate_nat {"));
         assert!(s.contains("chain prerouting"));
         // 没有具体规则

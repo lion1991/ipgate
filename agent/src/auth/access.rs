@@ -4,7 +4,7 @@
 //! 不变量：本地 `ipgate-agent` CLI 直接读写磁盘、SSH(22) 走系统认证，都不经此密钥；
 //! 丢了：SSH 进去 `ipgate-agent access-key --reset` 重置，再重新配对各设备。
 
-use crate::util::{random_bytes, to_hex, write_private};
+use crate::util::{atomic_write, random_bytes, to_hex};
 use anyhow::{anyhow, Result};
 use std::path::{Path, PathBuf};
 
@@ -16,14 +16,14 @@ fn file(data_dir: &Path) -> PathBuf {
 fn generate(data_dir: &Path) -> Result<String> {
     let key = to_hex(&random_bytes::<16>());
     std::fs::create_dir_all(data_dir)?;
-    write_private(&file(data_dir), key.as_bytes())?;
+    atomic_write(&file(data_dir), key.as_bytes(), 0o600)?;
     Ok(key)
 }
 
 /// 加载访问密钥；不存在则生成。即便当前没启用门禁也照常生成，
 /// 这样 `access-key` 子命令随时可印、用户一开 `require_access_key` 就能用。
 pub fn load_or_generate(data_dir: &Path) -> Result<String> {
-    if file(data_dir).exists() {
+    if file(data_dir).try_exists()? {
         load(data_dir)
     } else {
         generate(data_dir)

@@ -3,7 +3,7 @@
 //! 文件里只存配对码的 SHA-256（不存明文）。ADR 0007 起，「持有设备私钥」由 Noise
 //! 握手证明（客户端静态公钥随握手送达），这里只管配对码的限时 + 单次消费。
 
-use crate::util::{random_bytes, to_hex, write_private};
+use crate::util::{atomic_write, random_bytes, to_hex};
 use anyhow::{Context, Result};
 use chrono::{DateTime, Duration, Utc};
 use ipgate_proto::PairingCode;
@@ -32,7 +32,7 @@ fn file(data_dir: &Path) -> PathBuf {
 
 fn load(data_dir: &Path) -> Result<Pending> {
     let p = file(data_dir);
-    if p.exists() {
+    if p.try_exists()? {
         Ok(serde_json::from_str(&std::fs::read_to_string(&p)?).context("解析 pairing.json 失败")?)
     } else {
         Ok(Pending::default())
@@ -42,9 +42,7 @@ fn load(data_dir: &Path) -> Result<Pending> {
 fn save(data_dir: &Path, p: &Pending) -> Result<()> {
     std::fs::create_dir_all(data_dir)?;
     let path = file(data_dir);
-    let tmp = path.with_extension("json.tmp");
-    write_private(&tmp, &serde_json::to_vec_pretty(p)?)?;
-    std::fs::rename(&tmp, &path)?;
+    atomic_write(&path, &serde_json::to_vec_pretty(p)?, 0o600)?;
     Ok(())
 }
 

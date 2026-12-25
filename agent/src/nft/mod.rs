@@ -8,7 +8,7 @@ mod nat;
 mod parse;
 mod ruleset;
 
-pub use cli::NftCli;
+pub use cli::{bootstrap, NftCli};
 pub use nat::{render_nat_apply, render_nat_flush, ResolvedForward};
 pub use parse::{parse_set_elements, parse_set_elements_text};
 pub use ruleset::{add_element_script, delete_element_script, render_apply};
@@ -165,6 +165,7 @@ pub fn apply_ruleset(
 pub trait NatBackend {
     /// 原子全量应用：重建 `ip ipgate_nat` 表并载入所有（已解析的）转发规则。
     fn apply_nat(&self, forwards: &[ResolvedForward]) -> anyhow::Result<()>;
+    fn nat_present(&self) -> anyhow::Result<bool>;
     /// 清空：删除整张 `ip ipgate_nat` 表（无转发时）。
     fn flush_nat(&self) -> anyhow::Result<()>;
 }
